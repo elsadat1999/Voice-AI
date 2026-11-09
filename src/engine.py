@@ -8172,7 +8172,9 @@ class Engine:
             substitutions.setdefault("customer_name", substitutions.get("caller_name") if substitutions.get("caller_name") not in ("there", "unknown", "") else "يا غالي")
 
         substitutions.setdefault("store_name", "المتجر")
-        substitutions.setdefault("agent_name", "سارة")
+        gender_val = str(substitutions.get("voice_gender") or "").strip().lower()
+        default_agent_name = "فيصل" if gender_val in ("male", "man", "boy", "ذكر", "رجل") else "سارة"
+        substitutions.setdefault("agent_name", default_agent_name)
         substitutions.setdefault("coupon_code", "خصم خاص")
         substitutions.setdefault("cart_items", "منتجات سلتك")
         substitutions.setdefault("cart_total", "")
@@ -18528,7 +18530,7 @@ class Engine:
             'AI_PROVIDER', 'AI_AUDIO_PROFILE', 'AI_CONTEXT', 'AI_AGENT',
             'AAVA_CUSTOM_VARS_JSON', 'STORE_NAME', 'COUPON_CODE',
             'CUSTOMER_NAME', 'AGENT_NAME', 'CART_ITEMS', 'CART_TOTAL',
-            'VOICE_GENDER', 'AAVA_OUTBOUND'
+            'VOICE_GENDER', 'VOICE_NAME', 'AI_VOICE', 'AAVA_OUTBOUND'
         ]
         for var_name in vars_to_read:
             try:
@@ -18569,7 +18571,7 @@ class Engine:
         metadata = dict(getattr(session, 'call_metadata', {}) or {})
         if isinstance(getattr(session, 'outbound_custom_vars', None), dict):
             metadata.update(session.outbound_custom_vars)
-        for var_k in ['STORE_NAME', 'COUPON_CODE', 'CUSTOMER_NAME', 'AGENT_NAME', 'CART_ITEMS', 'CART_TOTAL', 'VOICE_GENDER']:
+        for var_k in ['STORE_NAME', 'COUPON_CODE', 'CUSTOMER_NAME', 'AGENT_NAME', 'CART_ITEMS', 'CART_TOTAL', 'VOICE_GENDER', 'VOICE_NAME', 'AI_VOICE']:
             if channel_vars.get(var_k):
                 metadata[var_k.lower()] = channel_vars[var_k]
                 if not getattr(session, 'outbound_custom_vars', None):
@@ -18577,6 +18579,27 @@ class Engine:
                 session.outbound_custom_vars[var_k.lower()] = channel_vars[var_k]
 
         session.call_metadata = metadata
+
+        # Resolve voice override from channel variables or custom vars
+        outbound_cv = getattr(session, 'outbound_custom_vars', {}) or {}
+        resolved_voice = (
+            channel_vars.get('AI_VOICE')
+            or channel_vars.get('VOICE_NAME')
+            or (outbound_cv.get('voice') if isinstance(outbound_cv, dict) else None)
+            or (outbound_cv.get('voice_name') if isinstance(outbound_cv, dict) else None)
+            or (outbound_cv.get('ai_voice') if isinstance(outbound_cv, dict) else None)
+        )
+        if not resolved_voice:
+            gender_val = (
+                channel_vars.get('VOICE_GENDER')
+                or (outbound_cv.get('voice_gender') if isinstance(outbound_cv, dict) else None)
+            )
+            if gender_val:
+                g_str = str(gender_val).strip().lower()
+                if g_str in ('male', 'man', 'boy', 'ذكر', 'رجل'):
+                    resolved_voice = 'Achird'
+                elif g_str in ('female', 'woman', 'girl', 'انثى', 'أنثى'):
+                    resolved_voice = 'Sulafat'
 
         if channel_vars.get('AAVA_OUTBOUND') == '1' or getattr(session, 'outbound_custom_vars', None):
             session.is_outbound = True
@@ -18910,6 +18933,9 @@ class Engine:
                 session.provider_overrides["provider_input_sample_rate_hz"] = transport.provider_input_sample_rate
                 session.provider_overrides["provider_output_encoding"] = transport.provider_output_encoding
                 session.provider_overrides["provider_output_sample_rate_hz"] = transport.provider_output_sample_rate
+                if resolved_voice:
+                    session.provider_overrides["voice"] = resolved_voice
+                    session.session_voice = resolved_voice
                 await self._save_session(session)
             except Exception:
                 logger.debug(
@@ -20490,6 +20516,7 @@ class Engine:
 
         greeting = overrides.get("greeting")
         prompt = overrides.get("prompt")
+        voice = overrides.get("voice")
         target_encoding = overrides.get("target_encoding")
         target_rate = overrides.get("target_sample_rate_hz")
         provider_input_encoding = overrides.get("provider_input_encoding")
@@ -20508,6 +20535,11 @@ class Engine:
                     # Some providers call this "prompt", others "instructions"
                     cfg.setdefault("prompt", prompt)
                     cfg.setdefault("instructions", prompt)
+                if voice:
+                    if "tts_voice_name" in cfg:
+                        cfg["tts_voice_name"] = voice
+                    if "voice" in cfg:
+                        cfg["voice"] = voice
                 if target_encoding:
                     cfg["target_encoding"] = target_encoding
                 if target_rate:
@@ -20541,6 +20573,11 @@ class Engine:
                         setattr(cfg, "prompt", prompt)
                     if hasattr(cfg, "instructions"):
                         setattr(cfg, "instructions", prompt)
+                if voice:
+                    if hasattr(cfg, "tts_voice_name"):
+                        setattr(cfg, "tts_voice_name", voice)
+                    if hasattr(cfg, "voice"):
+                        setattr(cfg, "voice", voice)
                 if target_encoding and hasattr(cfg, "target_encoding"):
                     setattr(cfg, "target_encoding", target_encoding)
                 if target_rate and hasattr(cfg, "target_sample_rate_hz"):
@@ -20981,124 +21018,80 @@ class Engine:
                             tools=provider_context["tools"],
                             tools_count=len(provider_context["tools"]),
                         )
-                        # Prefer per-call provider overrides (includes pre-call enrichment variables).
-                        overrides = dict(getattr(session, "provider_overrides", {}) or {})
-                        prompt_override = overrides.get("prompt")
-                        greeting_override = overrides.get("greeting")
+                # Prefer per-call provider overrides (includes pre-call enrichment variables).
+                overrides = dict(getattr(session, "provider_overrides", {}) or {})
+                prompt_override = overrides.get("prompt")
+                greeting_override = overrides.get("greeting")
 
-                        # Apply template substitution ({today}, {current_date}, etc.)
-                        # before sending to providers. Without this, the literal
-                        # placeholders reach the provider's LLM and the model has
-                        # no anchor for day-of-week reasoning — real bug observed
-                        # on deepgram during sanity testing where the agent
-                        # confidently said "April 27th, 2026 is a Tuesday" when
-                        # it's a Monday, and doubled down when the caller
-                        # corrected it. The other prompt-injection sites in this
-                        # file already substitute (engine.py:10093 for llm_options
-                        # system_prompt, e.g.); this provider_context path was
-                        # missed.
-                        if isinstance(prompt_override, str) and prompt_override.strip():
-                            substituted = self._apply_prompt_template_substitution(prompt_override, session)
-                            provider_context["prompt"] = substituted
-                            provider_context["instructions"] = substituted  # Alias for ElevenLabs
-                        elif hasattr(context_config, 'prompt') and context_config.prompt:
-                            substituted = self._apply_prompt_template_substitution(context_config.prompt, session)
-                            provider_context['prompt'] = substituted
-                            provider_context['instructions'] = substituted  # Alias for ElevenLabs
+                # Apply template substitution ({today}, {current_date}, etc.)
+                # before sending to providers. Without this, the literal
+                # placeholders reach the provider's LLM and the model has
+                # no anchor for day-of-week reasoning.
+                if isinstance(prompt_override, str) and prompt_override.strip():
+                    substituted = self._apply_prompt_template_substitution(prompt_override, session)
+                    provider_context["prompt"] = substituted
+                    provider_context["instructions"] = substituted  # Alias for ElevenLabs
+                elif context_config and hasattr(context_config, 'prompt') and context_config.prompt:
+                    substituted = self._apply_prompt_template_substitution(context_config.prompt, session)
+                    provider_context['prompt'] = substituted
+                    provider_context['instructions'] = substituted  # Alias for ElevenLabs
 
-                        try:
-                            from src.tools.runtime_guidance import build_in_call_tool_runtime_guidance
+                try:
+                    from src.tools.runtime_guidance import build_in_call_tool_runtime_guidance
 
-                            runtime_tool_guidance = build_in_call_tool_runtime_guidance(
-                                self._tool_config_for_session(session),
-                                provider_context.get("tools") or [],
+                    runtime_tool_guidance = build_in_call_tool_runtime_guidance(
+                        self._tool_config_for_session(session),
+                        provider_context.get("tools") or [],
+                    )
+                    if runtime_tool_guidance:
+                        runtime_tool_guidance = str(runtime_tool_guidance).strip()
+                        base_prompt = str(
+                            provider_context.get("prompt")
+                            or provider_context.get("instructions")
+                            or ""
+                        ).strip()
+                        existing_guidance = str(provider_context.get("tool_runtime_guidance") or "").strip()
+                        if existing_guidance == runtime_tool_guidance or (
+                            base_prompt and runtime_tool_guidance and runtime_tool_guidance in base_prompt
+                        ):
+                            combined_prompt = base_prompt
+                        else:
+                            combined_prompt = (
+                                f"{base_prompt}\n\n{runtime_tool_guidance}".strip()
+                                if base_prompt
+                                else runtime_tool_guidance
                             )
-                            if runtime_tool_guidance:
-                                runtime_tool_guidance = str(runtime_tool_guidance).strip()
-                                base_prompt = str(
-                                    provider_context.get("prompt")
-                                    or provider_context.get("instructions")
-                                    or ""
-                                ).strip()
-                                existing_guidance = str(provider_context.get("tool_runtime_guidance") or "").strip()
-                                if existing_guidance == runtime_tool_guidance or (
-                                    base_prompt and runtime_tool_guidance and runtime_tool_guidance in base_prompt
-                                ):
-                                    combined_prompt = base_prompt
-                                else:
-                                    combined_prompt = (
-                                        f"{base_prompt}\n\n{runtime_tool_guidance}".strip()
-                                        if base_prompt
-                                        else runtime_tool_guidance
-                                    )
-                                provider_context["prompt"] = combined_prompt
-                                provider_context["instructions"] = combined_prompt
-                                provider_context["tool_runtime_guidance"] = runtime_tool_guidance
-                                logger.debug(
-                                    "Injected runtime tool guidance into provider prompt",
-                                    call_id=call_id,
-                                    tool_count=len(provider_context.get("tools") or []),
-                                    guidance_length=len(runtime_tool_guidance),
-                                )
-                        except Exception:
-                            logger.debug("Failed to inject runtime tool guidance", call_id=call_id, exc_info=True)
-
-                        try:
-                            from src.tools.runtime_guidance import build_in_call_tool_runtime_guidance
-
-                            runtime_tool_guidance = build_in_call_tool_runtime_guidance(
-                                self.config.dict(),
-                                provider_context.get("tools") or [],
-                            )
-                            if runtime_tool_guidance:
-                                runtime_tool_guidance = str(runtime_tool_guidance).strip()
-                                base_prompt = str(
-                                    provider_context.get("prompt")
-                                    or provider_context.get("instructions")
-                                    or ""
-                                ).strip()
-                                existing_guidance = str(provider_context.get("tool_runtime_guidance") or "").strip()
-                                if existing_guidance == runtime_tool_guidance or (
-                                    base_prompt and runtime_tool_guidance and runtime_tool_guidance in base_prompt
-                                ):
-                                    combined_prompt = base_prompt
-                                else:
-                                    combined_prompt = (
-                                        f"{base_prompt}\n\n{runtime_tool_guidance}".strip()
-                                        if base_prompt
-                                        else runtime_tool_guidance
-                                    )
-                                provider_context["prompt"] = combined_prompt
-                                provider_context["instructions"] = combined_prompt
-                                provider_context["tool_runtime_guidance"] = runtime_tool_guidance
-                                logger.debug(
-                                    "Injected runtime tool guidance into provider prompt",
-                                    call_id=call_id,
-                                    tool_count=len(provider_context.get("tools") or []),
-                                    guidance_length=len(runtime_tool_guidance),
-                                )
-                        except Exception:
-                            logger.debug("Failed to inject runtime tool guidance", call_id=call_id, exc_info=True)
-
-                        if isinstance(greeting_override, str) and greeting_override.strip():
-                            provider_context["greeting"] = self._apply_prompt_template_substitution(greeting_override, session)
-                        elif hasattr(context_config, 'greeting') and context_config.greeting:
-                            provider_context['greeting'] = self._apply_prompt_template_substitution(context_config.greeting, session)
-
-                        # Per-agent/per-call voice override (7.3.0): override > agent > provider default.
-                        # Reconcile with what THIS provider can use. OpenAI/Google
-                        # retain their soft closed-catalog fallback, Grok passes
-                        # through custom clone IDs, and Deepgram receives the raw
-                        # explicit value for strict preflight validation.
-                        voice_source = _apply_provider_context_voice(
-                            provider,
-                            provider_context,
-                            overrides,
-                            context_config,
+                        provider_context["prompt"] = combined_prompt
+                        provider_context["instructions"] = combined_prompt
+                        provider_context["tool_runtime_guidance"] = runtime_tool_guidance
+                        logger.debug(
+                            "Injected runtime tool guidance into provider prompt",
                             call_id=call_id,
+                            tool_count=len(provider_context.get("tools") or []),
+                            guidance_length=len(runtime_tool_guidance),
                         )
-                        session.session_voice = provider_context.get("voice")
-                        session.voice_source = voice_source
+                except Exception:
+                    logger.debug("Failed to inject runtime tool guidance", call_id=call_id, exc_info=True)
+
+                if isinstance(greeting_override, str) and greeting_override.strip():
+                    provider_context["greeting"] = self._apply_prompt_template_substitution(greeting_override, session)
+                elif context_config and hasattr(context_config, 'greeting') and context_config.greeting:
+                    provider_context['greeting'] = self._apply_prompt_template_substitution(context_config.greeting, session)
+
+                # Per-agent/per-call voice override (7.3.0): override > agent > provider default.
+                # Reconcile with what THIS provider can use. OpenAI/Google
+                # retain their soft closed-catalog fallback, Grok passes
+                # through custom clone IDs, and Deepgram receives the raw
+                # explicit value for strict preflight validation.
+                voice_source = _apply_provider_context_voice(
+                    provider,
+                    provider_context,
+                    overrides,
+                    context_config,
+                    call_id=call_id,
+                )
+                session.session_voice = provider_context.get("voice")
+                session.voice_source = voice_source
             except Exception as e:
                 logger.warning(f"Failed to build provider context: {e}", call_id=call_id, exc_info=True)
             

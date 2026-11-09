@@ -1091,8 +1091,8 @@ class GoogleLiveProvider(AIProviderInterface):
 
     async def _send_setup(self, context: Optional[Dict[str, Any]]) -> None:
         """Send session setup message to Gemini Live API."""
-        # Use instructions from config (like OpenAI Realtime pattern)
-        system_prompt = self.config.instructions
+        # Use instructions from context or config (like OpenAI Realtime pattern)
+        system_prompt = (context or {}).get("instructions") or (context or {}).get("prompt") or self.config.instructions
         
         response_modalities = self._normalize_response_modalities(self.config.response_modalities)
         model_name = self._normalize_model_name(self.config.llm_model)
