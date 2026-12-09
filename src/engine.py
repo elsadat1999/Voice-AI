@@ -1,5 +1,4 @@
- 
- import asyncio
+import asyncio
 import contextlib
 import copy
 import logging
@@ -12517,7 +12516,12 @@ class Engine:
                     )
                 return
 
-            # Only relevant while streaming playback is active (agent is speaking).
+            # Only relevant while the agent is actively speaking (not while an idle
+            # continuous_stream remains open waiting for the caller's turn).
+            if not bool(getattr(session, "tts_playing", False)):
+                session.barge_in_candidate_ms = 0
+                session.barge_start_ts = 0.0
+                return
             try:
                 if not self.streaming_playback_manager.is_stream_active(call_id):
                     return
@@ -19850,14 +19854,19 @@ class Engine:
             # NOTE: This is now gated by per-provider config:
             # - input_gain_target_rms <= 0 or input_gain_max_db <= 0.0  => gain disabled (default)
             # - both > 0 => enable normalization with configured target/max gain.
-            if pcm_bytes and gain_target_rms > 0 and gain_max_db > 0.0:
+            # Always remove significant telephony DC offset before forwarding to
+            # realtime providers so DC bias never degrades server-side VAD or ASR
+            # even when input_gain is disabled.
+            if pcm_bytes:
                 try:
-                    # Remove DC offset before computing RMS or applying gain so
-                    # telephony DC bias is never amplified into distortion.
                     dc_offset = audioop.avg(pcm_bytes, 2)
                     if abs(dc_offset) > 32:
                         pcm_bytes = audioop.bias(pcm_bytes, 2, -dc_offset)
+                except Exception:
+                    pass
 
+            if pcm_bytes and gain_target_rms > 0 and gain_max_db > 0.0:
+                try:
                     current_rms = audioop.rms(pcm_bytes, 2)
                     target_rms = gain_target_rms
                     max_gain_db = gain_max_db

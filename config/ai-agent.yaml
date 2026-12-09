@@ -310,14 +310,10 @@ providers:
     type: full
     # Server-side VAD tuning (realtimeInputConfig.automaticActivityDetection)
     # Controls how Google detects speech start/end in the audio stream.
-    vad_start_of_speech_sensitivity: START_SENSITIVITY_LOW
-    vad_end_of_speech_sensitivity: END_SENSITIVITY_HIGH
-    vad_prefix_padding_ms: 200
     vad_start_of_speech_sensitivity: START_SENSITIVITY_HIGH
-    vad_end_of_speech_sensitivity: END_SENSITIVITY_LOW
+    vad_end_of_speech_sensitivity: END_SENSITIVITY_HIGH
     vad_prefix_padding_ms: 300
-    vad_silence_duration_ms: 700
-    greeting_protection_sec: 1.0
+    vad_silence_duration_ms: 500
     full_duplex_barge_in_3_8: false
     greeting_protection_sec: 5.0
   local:
