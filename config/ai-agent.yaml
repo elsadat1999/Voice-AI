@@ -313,8 +313,13 @@ providers:
     vad_start_of_speech_sensitivity: START_SENSITIVITY_LOW
     vad_end_of_speech_sensitivity: END_SENSITIVITY_HIGH
     vad_prefix_padding_ms: 200
+    vad_start_of_speech_sensitivity: START_SENSITIVITY_HIGH
+    vad_end_of_speech_sensitivity: END_SENSITIVITY_LOW
+    vad_prefix_padding_ms: 300
     vad_silence_duration_ms: 700
     greeting_protection_sec: 1.0
+    full_duplex_barge_in_3_8: false
+    greeting_protection_sec: 5.0
   local:
     # Local AI Server WebSocket URL. Bridge network uses container name.
     base_url: ${LOCAL_WS_URL:-ws://127.0.0.1:8765}
@@ -639,6 +644,41 @@ streaming:
 # In-Call HTTP Tools (AI-invokable during conversation)
 # ============================================================================
 in_call_tools:
+  # Cart recovery: the voice agent sends the WhatsApp (cart link + coupon) itself,
+  # mid-call, only after the customer confirms interest. The backend no longer
+  # sends it automatically when the call is originated.
+  # Enable it on the `carts` agent (Admin UI → Agents → carts → Tools).
+  # Requires AVA_ENGINE_INTERNAL_TOKEN in the engine .env (same value as the
+  # voice-customer-admin deployment).
+  send_cart_whatsapp:
+    kind: in_call_http_lookup
+    enabled: true
+    is_global: false
+    description: >-
+      أرسل للعميل رسالة واتساب فيها رابط إتمام سلته وكود الخصم.
+      استدعِ هذه الأداة مرة واحدة فقط، وفقط بعد أن يؤكد العميل صراحةً اهتمامه بإتمام الطلب
+      أو يوافق على استلام الرابط والكود على الواتساب. لا تستدعها في بداية المكالمة،
+      ولا إذا رفض العميل أو لم يُبدِ اهتماماً. لا تحتاج أي معطيات: رقم العميل وسلته معروفان من المكالمة.
+    timeout_ms: 8000
+    url: "http://voice-customer-admin-service:3000/api/v1/internal/send-cart-whatsapp"
+    method: POST
+    headers:
+      Content-Type: "application/json"
+      x-internal-token: "${AVA_ENGINE_INTERNAL_TOKEN}"
+    body_template: |
+      {
+        "channelId": "{call_id}",
+        "couponCode": "{coupon_code}",
+        "customerName": "{customer_name}"
+      }
+    parameters: []
+    output_variables:
+      success: "success"
+      message: "message"
+      status: "data.status"
+    return_raw_json: false
+    error_message: "ما قدرت أرسل رسالة الواتساب الحين، بس كود الخصم معك وتقدر تستخدمه مباشرة."
+
   # Example: n8n intent router (in-call) - AI sends the user message to an n8n webhook
   # Disabled by default. Enable and set URL to test.
   sample_n8n_in_call_tool:
@@ -1045,6 +1085,7 @@ vad:
   fallback_interval_ms: 4000
   max_utterance_duration_ms: 10000
   min_utterance_duration_ms: 600
+  upstream_squelch_enabled: false
   use_provider_vad: false
   utterance_padding_ms: 200
   webrtc_aggressiveness: 1

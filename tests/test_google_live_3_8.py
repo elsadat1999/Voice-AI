@@ -367,3 +367,43 @@ async def test_3_8_teardown_cancels_tool_before_mutation_starts(monkeypatch):
     await provider.stop_session()
     assert cancelled.is_set()
     execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_caller_words_before_tool_call_are_tracked_before_agent_farewell(monkeypatch):
+    """The caller's request precedes the reply in history, even though Gemini
+    finalizes input transcription only at turnComplete (after the farewell)."""
+    provider = GoogleLiveProvider(
+        config=GoogleProviderConfig(llm_model="gemini-3.8-live"),
+        on_event=AsyncMock(),
+    )
+    provider._call_id = "call-order"
+    provider._allowed_tools = ["hangup_call"]
+    provider._in_audio_burst = True
+    provider._turn_has_assistant_output = True
+    provider._input_transcription_buffer = "Can you send me the code on WhatsApp?"
+    provider._output_transcription_buffer = "Sorry, I couldn't send it. Have a great day!"
+    tracked = []
+
+    async def track(role, text):
+        tracked.append((role, text))
+
+    monkeypatch.setattr(provider, "_send_message", AsyncMock(return_value=True))
+    monkeypatch.setattr(provider, "_ensure_hangup_fallback_watchdog", AsyncMock())
+    monkeypatch.setattr(provider._tool_adapter, "execute_tool", AsyncMock(return_value={
+        "status": "success", "will_hangup": True, "message": "Have a great day!",
+    }))
+    monkeypatch.setattr(provider, "_track_conversation_message", track)
+    monkeypatch.setattr(ToolExecutionContext, "get_tool_block_response", AsyncMock(return_value=None))
+    monkeypatch.setattr("src.providers.google_live.record_in_call_tool_result", AsyncMock())
+
+    await provider._handle_tool_call({"toolCall": {"functionCalls": [
+        {"id": "fc-hangup", "name": "hangup_call", "args": {}}
+    ]}})
+    # The late turnComplete must not append the caller's sentence a second time.
+    await provider._handle_server_content({"serverContent": {"turnComplete": True}})
+
+    assert tracked == [
+        ("user", "Can you send me the code on WhatsApp?"),
+        ("assistant", "Sorry, I couldn't send it. Have a great day!"),
+    ]

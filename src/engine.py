@@ -1,4 +1,5 @@
-import asyncio
+ 
+ import asyncio
 import contextlib
 import copy
 import logging
@@ -631,6 +632,8 @@ class Engine:
         # Stateful resampling: maintain per-call/per-provider ratecv states to avoid drift
         # Provider input (caller -> provider) resample state
         self._resample_state_provider_in: Dict[str, Dict[str, Optional[tuple]]] = {}
+        # Smoothed per-call AGC gain state for provider input normalization
+        self._input_gain_state: Dict[str, float] = {}
         # Provider output (provider -> wire) resample state
         self._resample_state_provider_out: Dict[str, Optional[tuple]] = {}
         # Forced pipeline PCM16@16k path (per-call)
@@ -6619,10 +6622,11 @@ class Engine:
             caller_success = await self.ari_client.add_channel_to_bridge(bridge_id, caller_channel_id)
             if not caller_success:
                 raise RuntimeError("Failed to add caller channel to bridge")
-            logger.info("🎯 HYBRID ARI - Step 3: ✅ Caller added to bridge", 
-                       channel_id=caller_channel_id, 
+            logger.info("🎯 HYBRID ARI - Step 3: ✅ Caller added to bridge",
+                       channel_id=caller_channel_id,
                        bridge_id=bridge_id)
             self.bridges[caller_channel_id] = bridge_id
+            await self._start_call_recording(caller_channel_id)
             
             # Create CallSession and store in SessionStore
             session = CallSession(
@@ -7432,6 +7436,7 @@ class Engine:
             'queue-answered': self._handle_queue_answered,
             'queue-failed': self._handle_queue_failed,
             'bgm': self._handle_background_music_channel,  # Background music snoop channel (AAVA-89)
+            'call-recording': self._handle_call_recording_channel,
         }
         
         handler = handlers.get(action_type)
@@ -7455,6 +7460,54 @@ class Engine:
                    channel_id=channel_id,
                    call_id=call_id)
         # Don't hang up - let MOH play. Channel cleanup happens in _stop_background_music()
+
+    @staticmethod
+    def call_recording_name(call_id: str) -> str:
+        """Stored ARI recording name for a call; the customer panel fetches it by this name."""
+        return "ava-call-" + re.sub(r"[^A-Za-z0-9_-]", "-", str(call_id))
+
+    async def _start_call_recording(self, caller_channel_id: str) -> None:
+        """Record the whole conversation (caller + agent) when CALL_RECORDING_ENABLED is set.
+
+        A snoop channel on the caller leg hears both directions without touching
+        the call's bridge or media path; it enters Stasis as a 'call-recording'
+        action and records itself. Asterisk ends the snoop, and so the
+        recording, when the caller hangs up. The customer panel downloads the
+        file after the call for an accurate transcript and then deletes it.
+        """
+        if str(os.getenv("CALL_RECORDING_ENABLED", "")).strip().lower() not in ("1", "true", "yes", "on"):
+            return
+        try:
+            response = await self.ari_client.send_command(
+                "POST",
+                f"channels/{caller_channel_id}/snoop",
+                params={
+                    "spy": "both",
+                    "whisper": "none",
+                    "app": self.config.asterisk.app_name,
+                    "appArgs": f"call-recording,{caller_channel_id}",
+                },
+            )
+            status = response.get("status") if isinstance(response, dict) else None
+            if status is not None and not (200 <= int(status) < 300):
+                logger.warning("Call recording snoop failed", call_id=caller_channel_id, response=response)
+        except Exception:
+            # Recording is best effort; never let it affect the call.
+            logger.warning("Call recording snoop failed", call_id=caller_channel_id, exc_info=True)
+
+    async def _handle_call_recording_channel(self, channel_id: str, args: list):
+        """Snoop channel for call recording entered Stasis: record it until it ends."""
+        self._seen_aux_channels.add(channel_id)
+        call_id = args[1] if len(args) > 1 else channel_id
+        ok = await self.ari_client.record_channel(
+            channel_id,
+            name=self.call_recording_name(call_id),
+            format="wav",
+            if_exists="overwrite",
+            max_duration_seconds=900,
+        )
+        if not ok:
+            await self.ari_client.hangup_channel(channel_id)
 
     @staticmethod
     def _primary_media_channel_ids(session: CallSession) -> tuple[str, ...]:
@@ -10580,6 +10633,7 @@ class Engine:
 
             # Clear per-call resample states to prevent unbounded memory growth
             self._resample_state_provider_in.pop(call_id, None)
+            self._input_gain_state.pop(call_id, None)
             self._resample_state_provider_out.pop(call_id, None)
             self._resample_state_pipeline16k.pop(call_id, None)
             self._resample_state_vad8k.pop(call_id, None)
@@ -19798,42 +19852,48 @@ class Engine:
             # - both > 0 => enable normalization with configured target/max gain.
             if pcm_bytes and gain_target_rms > 0 and gain_max_db > 0.0:
                 try:
-                    # audioop already imported at module level - don't re-import here!
+                    # Remove DC offset before computing RMS or applying gain so
+                    # telephony DC bias is never amplified into distortion.
+                    dc_offset = audioop.avg(pcm_bytes, 2)
+                    if abs(dc_offset) > 32:
+                        pcm_bytes = audioop.bias(pcm_bytes, 2, -dc_offset)
+
                     current_rms = audioop.rms(pcm_bytes, 2)
                     target_rms = gain_target_rms
                     max_gain_db = gain_max_db
-                    
-                    if current_rms > 10:  # Only apply if audio has some energy
-                        gain_needed = target_rms / current_rms
-                        max_gain = 10 ** (max_gain_db / 20.0)
-                        gain = min(gain_needed, max_gain)
-                        
-                        if gain > 1.05:  # Apply if gain needed is >5%
-                            pcm_bytes = audioop.mul(pcm_bytes, 2, gain)
-                            actual_rms = audioop.rms(pcm_bytes, 2)
-                            
-                            # CRITICAL: Warn about excessive gain (indicates audio quality issues)
-                            # High gain on low-quality audio causes distortion and speech recognition failures
-                            if gain > 10.0:
-                                logger.warning(
-                                    "⚠️ AUDIO QUALITY ISSUE: Excessive gain required!",
-                                    call_id=call_id,
-                                    provider=provider_name,
-                                    gain_multiplier=f"{gain:.1f}x",
-                                    rms_before=current_rms,
-                                    rms_target=target_rms,
-                                    recommendation="Check SIP trunk rxgain configuration - incoming audio too quiet",
-                                )
-                            
-                            logger.info(
-                                "🔊 Provider input: Gain applied",
-                                call_id=call_id,
-                                provider=provider_name,
-                                rms_before=current_rms,
-                                rms_after=actual_rms,
-                                rms_target=target_rms,
-                                gain=f"{gain:.2f}",
-                            )
+                    max_gain = 10 ** (max_gain_db / 20.0)
+                    prev_gain = self._input_gain_state.get(call_id, 1.0)
+
+                    # Ignore pure line noise / silence (RMS <= 60) and smoothly
+                    # track target gain (EMA) so gain never jumps abruptly every 20ms.
+                    if current_rms > 60:
+                        desired_gain = min(target_rms / current_rms, max_gain)
+                        desired_gain = max(1.0, desired_gain)
+                        alpha = 0.25 if desired_gain < prev_gain else 0.08
+                        gain = prev_gain + alpha * (desired_gain - prev_gain)
+                    else:
+                        # Gently decay toward unity during quiet/noise frames
+                        gain = prev_gain + 0.05 * (1.0 - prev_gain)
+
+                    # Peak-safe ceiling to prevent int16 hard clipping
+                    peak = audioop.max(pcm_bytes, 2)
+                    if peak > 0:
+                        gain = min(gain, 28000.0 / float(peak))
+
+                    self._input_gain_state[call_id] = gain
+
+                    if gain > 1.05:  # Apply if gain needed is >5%
+                        pcm_bytes = audioop.mul(pcm_bytes, 2, gain)
+                        actual_rms = audioop.rms(pcm_bytes, 2)
+                        logger.debug(
+                            "🔊 Provider input: Gain applied",
+                            call_id=call_id,
+                            provider=provider_name,
+                            rms_before=current_rms,
+                            rms_after=actual_rms,
+                            rms_target=target_rms,
+                            gain=f"{gain:.2f}",
+                        )
                 except Exception as e:
                     logger.error(f"Provider input normalization failed: {e}", call_id=call_id, exc_info=True)
             

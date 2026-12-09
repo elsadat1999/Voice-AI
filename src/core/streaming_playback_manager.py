@@ -2144,9 +2144,16 @@ class StreamingPlaybackManager:
                 and target_fmt in ("slin", "slin16", "linear16", "pcm16")
                 and src_rate == target_rate
             ):
-                # Fast path PCM16->PCM16: still apply egress swap if required (with auto-probe)
+                # Fast path PCM16->PCM16: apply segment-start attack envelope and
+                # peak-only soft limiter so AudioSocket slin frames never pop or
+                # hard-clip when Asterisk transcodes slin -> ulaw for SIP trunks.
                 self._resample_states[call_id] = None
-                return chunk
+                out_pcm = chunk
+                if out_pcm and self.attack_ms > 0:
+                    out_pcm = self._apply_attack_envelope(call_id, out_pcm, target_rate, stream_info)
+                if out_pcm and self.limiter_enabled:
+                    out_pcm = self._apply_soft_limiter(out_pcm, self.limiter_headroom_ratio)
+                return out_pcm
 
             working = chunk
             resample_state = self._resample_states.get(call_id)
@@ -2641,8 +2648,48 @@ class StreamingPlaybackManager:
         return pcm_bytes
 
     def _apply_soft_limiter(self, pcm_bytes: bytes, headroom_ratio: float = 0.8) -> bytes:
-        """DISABLED - limiter was causing unnecessary audio processing."""
-        return pcm_bytes
+        """Peak-triggered soft limiter for PCM16 LE audio.
+
+        Audio below the knee passes through bit-for-bit untouched (O(1) peak check).
+        Peaks above the knee are smoothly compressed with a tanh curve below 31500
+        to avoid harsh clipping distortion during Asterisk slin -> ulaw transcoding.
+        """
+        if not pcm_bytes or len(pcm_bytes) < 2:
+            return pcm_bytes
+        try:
+            # Ensure even byte length for 16-bit samples
+            tail = b""
+            work = pcm_bytes
+            if len(work) % 2:
+                tail = work[-1:]
+                work = work[:-1]
+            if not work:
+                return pcm_bytes
+
+            # Knee sits at least at 26000 so normal conversational speech is untouched,
+            # while hot peaks heading toward int16/ulaw clipping are softly rounded.
+            ratio = max(0.5, min(0.95, float(headroom_ratio)))
+            knee = max(26000.0, 32767.0 * ratio)
+            peak = audioop.max(work, 2)
+            if peak <= knee:
+                return pcm_bytes
+
+            ceiling = 31500.0
+            span = max(1.0, ceiling - knee)
+            import numpy as np
+
+            samples = np.frombuffer(work, dtype=np.int16).astype(np.float64)
+            abs_s = np.abs(samples)
+            over = abs_s > knee
+            if not np.any(over):
+                return pcm_bytes
+            excess = (abs_s[over] - knee) / span
+            limited = knee + span * np.tanh(excess)
+            samples[over] = np.sign(samples[over]) * limited
+            out = np.clip(np.rint(samples), -32768, 32767).astype(np.int16).tobytes()
+            return out + tail if tail else out
+        except Exception:
+            return pcm_bytes
 
     def _trim_leading_silence(self, pcm_bytes: bytes, threshold_rms: int = 100) -> bytes:
         """

@@ -311,6 +311,8 @@ class GoogleLiveProvider(AIProviderInterface):
         
         # Metrics tracking
         self._session_start_time: Optional[float] = None
+        self._has_arabic_system_prompt: bool = False
+        self._completed_non_hangup_tools: set[str] = set()
         # Tool response sizing: keep Google toolResponse payloads small to avoid provider errors.
         self._tool_response_max_bytes: int = 8000
         self._session_gauge_incremented: bool = False
@@ -565,7 +567,7 @@ class GoogleLiveProvider(AIProviderInterface):
         self._input_transcription_buffer = ""
         self._last_input_transcription_fragment = ""
         logger.info(
-            "Google Live flushed pending user transcription before fallback hangup",
+            "Google Live flushed pending user transcription",
             call_id=self._call_id,
             reason=reason,
             text=pending[:150],
@@ -1192,6 +1194,7 @@ class GoogleLiveProvider(AIProviderInterface):
         }
 
         if system_prompt:
+            self._has_arabic_system_prompt = bool(re.search(r"[\u0600-\u06FF]", system_prompt))
             # Live API expects `systemInstruction` (Content).
             setup_msg["setup"]["systemInstruction"] = {
                 "parts": [{"text": system_prompt}]
@@ -2383,6 +2386,72 @@ class GoogleLiveProvider(AIProviderInterface):
             # Stop the watchdog from double-firing.
             self._hangup_fallback_emitted = True
 
+    _AUTOMATED_SYSTEM_PATTERNS = (
+        "at the tone",
+        "record your message",
+        "leave a message",
+        "voicemail",
+        "voice mail",
+        "mailbox",
+        "not available",
+        "cannot be completed",
+        "please hold",
+        "operator",
+        "switched off",
+        "unreachable",
+        "out of reach",
+        "the number you have",
+        "the subscriber",
+        "press 1",
+        "press 2",
+        "press 0",
+    )
+
+    def _maybe_block_early_misheard_hangup(self) -> Optional[Dict[str, Any]]:
+        """Block premature hangup_call (<40s) on Arabic calls caused by non-Arabic ASR hallucination.
+
+        Legitimate hangups remain allowed:
+        - After 40 seconds into the call
+        - After a substantive action tool (e.g. send_cart_whatsapp) succeeded
+        - When the caller spoke Arabic (explicit Arabic rejection)
+        - When the transcription matches a confirmed voicemail / carrier recording
+        """
+        if not (self._has_arabic_system_prompt or getattr(self, "_context_name", None) == "carts"):
+            return None
+        if not self._session_start_time:
+            return None
+        elapsed = time.time() - self._session_start_time
+        if elapsed >= 40.0:
+            return None
+        if self._completed_non_hangup_tools:
+            return None
+
+        last_user = (self._last_final_user_text or self._input_transcription_buffer or "").strip()
+        if not last_user:
+            return None
+        # Allow explicit Arabic rejections / responses.
+        if re.search(r"[\u0600-\u06FF]", last_user):
+            return None
+        lower = last_user.lower()
+        if any(pat in lower for pat in self._AUTOMATED_SYSTEM_PATTERNS):
+            return None
+
+        logger.warning(
+            "Blocked premature hangup_call on non-Arabic misheard caller transcript",
+            call_id=self._call_id,
+            elapsed_sec=round(elapsed, 2),
+            last_user_preview=last_user[:80],
+        )
+        return {
+            "status": "blocked",
+            "will_hangup": False,
+            "message": (
+                "Hangup blocked: the caller's audio was misheard as non-Arabic text "
+                "during the first 40 seconds. Do NOT hang up and do NOT say you couldn't help. "
+                "Say in Arabic: «معليش الخط مو واضح، تسمعني؟» and wait for their reply."
+            ),
+        }
+
     async def _handle_tool_call(self, data: Dict[str, Any]) -> None:
         """Handle toolCall message."""
         owner_call_id = self._call_id
@@ -2404,6 +2473,14 @@ class GoogleLiveProvider(AIProviderInterface):
 
         self._tool_response_pending = True
         try:
+            # The caller's words caused this tool call, so commit them now.
+            # Gemini only finalizes input transcription at turnComplete, which
+            # arrives after any speech that follows the tool (e.g. a farewell
+            # tracked at the hangup boundary), and the history would otherwise
+            # show the caller's sentence after the agent's reply.
+            with contextlib.suppress(Exception):
+                await self._flush_pending_user_transcription(reason="tool_call")
+
             # Extract function call details (camelCase per official API)
             function_calls = tool_call.get("functionCalls", [])
             
@@ -2447,6 +2524,8 @@ class GoogleLiveProvider(AIProviderInterface):
                 )
 
                 block_result = await tool_context.get_tool_block_response(func_name)
+                if not block_result and func_name == "hangup_call":
+                    block_result = self._maybe_block_early_misheard_hangup()
                 if block_result:
                     result = block_result
                 elif not self._allowed_tools or not self._tool_adapter.registry.is_tool_allowed(func_name, self._allowed_tools):
@@ -2467,6 +2546,12 @@ class GoogleLiveProvider(AIProviderInterface):
                         func_args,
                         tool_context,
                     )
+                    if (
+                        func_name != "hangup_call"
+                        and isinstance(result, dict)
+                        and result.get("status") == "success"
+                    ):
+                        self._completed_non_hangup_tools.add(func_name)
 
                 await record_in_call_tool_result(
                     session_store=getattr(self, "_session_store", None),
