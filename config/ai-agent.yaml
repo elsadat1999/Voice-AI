@@ -278,8 +278,8 @@ providers:
       ${GOOGLE_LIVE_GREETING:-Hi! I'm powered by Google Gemini Live API. Try
       interrupting me!}
     input_encoding: ulaw
-    input_gain_max_db: 0
-    input_gain_target_rms: 0
+    input_gain_max_db: 9
+    input_gain_target_rms: 1200
     input_sample_rate_hz: 8000
     llm_max_output_tokens: 8192
     # Production-grade barge-in (server-side `interrupted` VAD) requires Vertex AI's GA Live model.
@@ -621,14 +621,14 @@ streaming:
   diag_pre_secs: 1
   empty_backoff_ticks_max: 5
   fallback_timeout_ms: 8000
-  greeting_min_start_ms: 80
+  greeting_min_start_ms: 200
   # ExternalMedia greeting reliability: wait briefly for inbound RTP to establish the remote endpoint,
   # then fall back to file playback if RTP is still not routable (Asterisk may not emit RTP until speech).
   greeting_rtp_wait_ms: 250
   jitter_buffer_ms: 950
   keepalive_interval_ms: 5000
-  low_watermark_ms: 100
-  min_start_ms: 120
+  low_watermark_ms: 140
+  min_start_ms: 200
   normalizer:
     enabled: true
     max_gain_db: 9.0
