@@ -9,6 +9,12 @@ Google AI integration provides two modes for the Asterisk AI Voice Agent:
 
 This guide covers setup for both modes.
 
+For v7.7.1, the modular Google LLM default is `models/gemini-3.8-flash` when
+no model is selected; explicit saved selections remain unchanged. Native Google
+Live's default is not changed by this modular update. See the
+[Admin capability notes](ADMIN_UI_GUIDE.md#providers) for model-specific sampling
+controls, complete-candidate selection and summary truncation handling.
+
 If you used the Admin UI Setup Wizard, you may not need to follow this guide end-to-end. For first-call onboarding and transport selection, see:
 - `INSTALLATION.md`
 - `Transport-Mode-Compatibility.md`
@@ -76,6 +82,16 @@ If you omit these, the engine selects the default Agent/provider using the prece
 ```bash
 asterisk -rx "dialplan reload"
 ```
+
+## Google Live playback prefill (v7.7)
+
+`providers.google_live.playback_prefill_ms` is opt-in and defaults to `0`.
+It accepts `0`–`3000` milliseconds and can smooth streamed playback at the cost
+of extra first-audio latency. It is not a substitute for greeting readiness or
+a guarantee against provider/network stalls. Save the provider configuration
+and restart the engine to apply it; leave it at zero unless your deployment
+needs buffering. See the [configuration reference](Configuration-Reference.md)
+for the separate greeting timing controls and audio profile settings.
 
 ## Pipelines (Optional / Operator-Defined)
 
@@ -207,9 +223,15 @@ pipelines:
 
 If using service account authentication, grant these roles:
 
-- **Cloud Speech-to-Text User** (`roles/speech.user`)
-- **Cloud Text-to-Speech User** (`roles/texttospeech.user`)
-- **Generative AI User** (`roles/aiplatform.user`)
+- For Cloud Speech-to-Text, use the [Cloud Speech Client role](https://docs.cloud.google.com/iam/docs/roles-permissions/speech)
+  (`roles/speech.client`).
+- For Text-to-Speech, enable the Cloud Text-to-Speech API and use the credential
+  path described in [Google pipeline authentication](Configuration-Reference.md#google-pipelines).
+  See [Google authentication guidance](https://docs.cloud.google.com/text-to-speech/docs/authentication)
+  for the applicable service-account and quota permissions.
+- Default pipeline endpoints are `generativelanguage.googleapis.com` for LLM,
+  `speech.googleapis.com` for STT, and `texttospeech.googleapis.com` for TTS.
+  Configure Vertex access separately only for the Google Live Vertex mode.
 
 Google Live / Generative Language access is authenticated with API key or OAuth credentials. There is no separate `roles/generativelanguage.liveapi.user` IAM role.
 
@@ -382,6 +404,89 @@ End-to-end testing on 2026-05-09 with `llm_model: gemini-3.1-flash-live-preview`
 
 Investigation logs and timeline are captured in the [#350 / #356 verification discussion on PR #384](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/pull/384).
 
+### Greeting and post-playback echo protection
+
+For Google sessions using engine-managed input gating (including Gemini 2.5 and
+Gemini 3.8 with native full-duplex disabled), greeting input remains silence-gated
+until caller-facing playback drains. Generation completion alone does not prove
+that buffered audio has finished playing (#849). This applies to Vertex and
+Developer API without enabling long-response playback.
+
+Playback gating starts with the first playback, normally the greeting. Before that
+point, caller audio on these sessions is forwarded to Google unless the
+pre-greeting guard withholds it. Google's server VAD can treat forwarded audio as
+an interruption, and Google then cancels and discards the in-progress greeting
+generation. No local guard can recover audio that was never generated, so the
+caller can be left in silence. When a greeting is configured,
+`barge_in.pre_greeting_input_suppress_ms` (default 8000, range 0 to
+10000, 0 disables) sends silence in place of caller audio on AudioSocket and the
+shared ExternalMedia/WebSocket input path from call start until the first playback
+begins. Frames that arrive before the Google session is active are dropped, as
+before, and are not counted as protected. Playback gating then takes over without
+a gap. The value is a ceiling measured from call start on a monotonic clock, so
+wall-clock adjustments do not move it. The default covers the time some Google
+endpoints take to produce the first greeting audio, which can be several seconds
+on Developer API native-audio preview models. When the first playback starts
+within the window, the guard releases at that point, so the full value is reached
+only when no playback starts within it. When the value elapses, real caller audio
+resumes even if Google never produced a greeting, and the guard does not re-engage
+for that call. Withholding caller audio in this interval cannot cut off the agent,
+because the agent has not spoken yet. A caller who speaks before the greeting is
+not heard, however, and may need to repeat themselves after the greeting.
+
+The engine logs `Google pre-greeting input protection engaged` when the guard first
+silences a frame and `Google pre-greeting input protection released` on the first
+frame after it ends, each at most once per call. The release line carries a `reason`
+of `greeting_started`, `window_expired` or `not_applicable`. The reason reflects the
+state at that first frame. If the first playback has started by then, the reason is
+`greeting_started` even when the window has also elapsed or the session no longer
+uses engine-managed Google gating. Otherwise the reason is `not_applicable` when the
+guard no longer applies to the session, for example because the session no longer
+uses that gating or a hot reload set the window to 0, and `window_expired` when the
+guard still applies but its window has elapsed. Once the guard has engaged,
+`RCA_CALL_END` carries the protected frame count and duration under
+`google_pre_greeting_protection`, plus the release reason once the guard has
+released. The counters are present even when the call ends while the guard is
+engaged. For a call where the guard never engaged, that entry is empty. Configure it
+in **Advanced → Barge-in → Show advanced settings → Pre-Greeting Input Suppress
+(ms)**. Sessions without a configured greeting keep real caller audio, because
+Google is already listening for the caller's first words.
+
+This is a global Barge-in setting, so the provider form and setup wizard do not
+duplicate its control. Wizard provider saves preserve the effective base/local
+value, including 0 to disable it. An absent key keeps the engine's 8000 ms default.
+
+`barge_in.post_tts_end_protection_ms` also applies to these sessions on AudioSocket
+and the shared ExternalMedia/WebSocket input path (#850). The engine substitutes
+silence at the normal frame rate, then resumes real caller audio. Confirmed drain
+supersedes the earlier gating-token timestamp; protection starts at the last
+emitted audio frame, including input received during the transport quiet wait.
+The existing transport quiet tail
+counts toward the configured interval rather than adding a second full delay.
+Zero disables this additional guard. Increasing it can discard the beginning of
+an early reply. Accepted mid-call barge-in resumes caller input without a new
+post-playback mute. Later turns retain the existing interruption ownership.
+
+Gemini 3.8 native full-duplex deliberately keeps real caller audio flowing during
+and after output. Neither engine input guard applies in that mode. Other native
+continuous-input providers are unchanged. Configure the post-playback guard in
+**Advanced → Barge-in → Post-TTS Protection (ms)**.
+
+Both fields belong to the `barge_in` section, which the AI Engine can hot reload.
+When a save changes only Barge-in settings, the Admin UI recommends a hot reload:
+Save Changes, then Apply Changes, and the AI Engine loads the new values without a
+restart and without dropping calls. If an earlier change already requires a
+restart, the Admin UI offers Restart AI Engine instead. The engine reads both
+values from its current configuration on every caller frame, so a hot reload
+also changes them for calls in progress, starting with the next frame. For a call
+still inside its pre-greeting window, the window is measured from that call's
+start against the new value. A larger value extends protection, a value at or
+below the time already elapsed releases it with `window_expired`, and 0 releases
+it with `not_applicable`. A guard that has already released stays released. A
+call that had not engaged the guard, for example because the value was 0,
+engages it at the next frame if no playback has started and the new window has
+not elapsed.
+
 ### Hangup Fallback Tuning
 
 Google Live may occasionally miss or delay `turnComplete` near the end of a farewell.  
@@ -455,7 +560,7 @@ providers:
 
 `long_audio_backlog_sec` defaults to **120 seconds** and accepts **10–120**. It controls queued audio capacity, not total response duration or how long Google is asked to speak. The checkbox is the UI control; the advanced budget is configured in YAML. See the [configuration reference](Configuration-Reference.md#google-live-monolithic-agent).
 
-The backlog is bounded by audio bytes and item count. Overflow or failed drain ends the call with an explicit error instead of silently dropping speech chunks. Playback drain, rather than generation completion, releases input gating. Barge-in discards the queued response and clears playback-owned gating so subsequent caller input can resume. Terminal tool actions retain their protocol completion boundary. On opted-in, silence-gated Developer calls, local fallback caps the required qualifying speech at 120 ms (or a shorter configured duration) within a 200-ms window, tolerating quiet gaps up to 40 ms; the existing energy threshold, enhanced-VAD votes, greeting protection, cooldown and media isolation still apply. Vertex and opt-out timing are unchanged; Gemini 3.8 native full-duplex interruption continues to use the provider signal.
+The backlog is bounded by audio bytes and item count. Overflow or failed drain ends the call with an explicit error instead of silently dropping speech chunks. Playback drain, rather than generation completion, releases input gating. Barge-in discards the queued response and clears playback-owned gating so subsequent caller input can resume. Terminal tool actions retain their protocol completion boundary. On opted-in, silence-gated Developer calls, local fallback caps the required qualifying speech at 120 ms (or a shorter configured duration) within a 200-ms window, tolerating quiet gaps up to 40 ms; the existing energy threshold, enhanced-VAD votes, greeting protection, cooldown and media isolation still apply. Vertex and opt-out sessions share the greeting/post-playback protection described above; Gemini 3.8 native full-duplex interruption continues to use the provider signal.
 
 An interrupted terminal response cannot reuse its old audio or completion boundary to hang up. If the Developer connection closes abnormally, already-accepted audio receives at most eight seconds to drain before cleanup, with transfer/caller teardown taking priority. This may preserve a short buffered farewell; it does not fix an upstream API error or recover audio that Google never generated. Overflows and stalled playback remain explicit failures. Disabling the checkbox restores the original queue/completion path after saving and restarting. Stopping old playback locally and receiving Google's next response are separate events; the option cannot guarantee the model's response latency.
 

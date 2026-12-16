@@ -4,7 +4,7 @@ export interface ToolDef {
     name: string;
     description?: string;
     phase?: string;     // 'pre_call' | 'in_call' | 'post_call'
-    source?: string;    // 'builtin' | 'http' | 'mcp'
+    source?: string;    // 'builtin' | 'http' | 'mcp' | 'a2a'
     is_global?: boolean;
 }
 
@@ -22,16 +22,22 @@ export interface AgentToolState {
     backgroundMusic: string;          // extra.background_music
     connectionAudio: string;          // extra.connection_audio (Asterisk media URI)
     noInput: Record<string, unknown>; // extra.no_input per-agent policy overrides
+    completionDefault?: string;
+    completionDestinationKeys?: string[];
+    completionSelected?: boolean;
     hangupMarkerStrategy: 'inherit' | 'extend' | 'replace';
     hangupEndCallMarkers: string[];
     extraPassthrough: Record<string, unknown>; // extra keys we do not own (+ object-form in_call_http_tools)
     mcpJsonRaw: string;               // mcp_json preserved verbatim — NOTE: no runtime effect, MCP is configured globally not per-agent (audit LOW-T2)
+    storedJson?: Partial<Record<'tools_json' | 'tool_configs_json' | 'hangup_policy_json', string>>;
     transferDestinationPolicy: ResourcePolicy;
     transferDestinationKeys: string[];
     googleCalendarPolicy: ResourcePolicy;
     googleCalendarKeys: string[];
     microsoftCalendarPolicy: ResourcePolicy;
     microsoftAccountKeys: string[];
+    calendlyPolicy: ResourcePolicy;
+    calendlyKeys: string[];
     voicemailMailboxPolicy: ResourcePolicy;
     voicemailMailboxKey: string;
 }
@@ -59,6 +65,7 @@ const sanitizeNoInputOverrides = (raw: Record<string, unknown>): Record<string, 
         'enabled', 'inbound_enabled', 'outbound_enabled',
         'initial_timeout_sec', 'grace_timeout_sec', 'max_check_ins',
         'check_in_message', 'final_message',
+        'timeout_action', 'fallback_destination', 'transfer_message',
     ]);
     const unsafePassthroughKeys = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -84,6 +91,10 @@ const sanitizeNoInputOverrides = (raw: Record<string, unknown>): Record<string, 
             sanitized[key] = value.trim();
         }
     }
+    for (const key of ['timeout_action', 'fallback_destination', 'transfer_message']) {
+        // Preserve unsupported/stale values visibly; the API remains authoritative.
+        if (typeof raw[key] === 'string' && raw[key].trim()) sanitized[key] = raw[key].trim();
+    }
     return sanitized;
 };
 
@@ -98,15 +109,26 @@ function safeParseObject(raw?: string | null): Record<string, unknown> {
 }
 
 export interface AgentLike {
-    provider?: string;
-    tools_json?: string;
-    mcp_json?: string;
-    extra_json?: string;
-    tool_configs_json?: string;
-    hangup_policy_json?: string;
+    provider?: string | null;
+    tools_json?: string | null;
+    mcp_json?: string | null;
+    extra_json?: string | null;
+    tool_configs_json?: string | null;
+    hangup_policy_json?: string | null;
 }
 
 export function parseAgentConfig(agent: AgentLike | null | undefined): AgentToolState {
+    const storedJson: AgentToolState['storedJson'] = {};
+    for (const column of ['tools_json', 'tool_configs_json', 'hangup_policy_json'] as const) {
+        const raw = agent?.[column];
+        const marker = raw && safeParseObject(raw).__ava_stored_json__;
+        if (raw && typeof marker === 'string' && marker.includes('«secret:')) {
+            storedJson[column] = raw;
+        }
+    }
+    // Legacy Context imports can store a tool-to-settings object. The tool
+    // picker edits a list, so preserve this form until a replacement is chosen.
+    if (agent?.tools_json?.trimStart().startsWith('{')) storedJson.tools_json = agent.tools_json;
     const extra = safeParseObject(agent?.extra_json);
     const toolConfigs = safeParseObject(agent?.tool_configs_json);
     const hangupPolicy = safeParseObject(agent?.hangup_policy_json);
@@ -138,7 +160,12 @@ export function parseAgentConfig(agent: AgentLike | null | undefined): AgentTool
 
     let inCallTools: string[] = [];
     if (agent?.tools_json && agent.tools_json.trim()) {
-        try { inCallTools = asStrArray(JSON.parse(agent.tools_json)); } catch { inCallTools = []; }
+        const toolMap = safeParseObject(agent.tools_json);
+        if (storedJson.tools_json) {
+            if (!toolMap.__ava_stored_json__) inCallTools = Object.keys(toolMap);
+        } else {
+            try { inCallTools = asStrArray(JSON.parse(agent.tools_json)); } catch { inCallTools = []; }
+        }
     }
 
     return {
@@ -155,11 +182,15 @@ export function parseAgentConfig(agent: AgentLike | null | undefined): AgentTool
         backgroundMusic: asString(extra['background_music']),
         connectionAudio: asString(extra['connection_audio']),
         noInput: asObject(extra['no_input']),
+        completionDefault: asString(asObject(toolConfigs['hangup_call'])['default_next_step']),
+        completionSelected: Object.prototype.hasOwnProperty.call(asObject(toolConfigs['hangup_call']), 'destination_keys'),
+        completionDestinationKeys: asStrArray(asObject(toolConfigs['hangup_call'])['destination_keys']),
         hangupMarkerStrategy,
         hangupEndCallMarkers: hangupMarkerStrategy === 'inherit'
             ? [] : asStrArray(hangupPolicy['end_call']),
         extraPassthrough: passthrough,
         mcpJsonRaw: agent?.mcp_json || '',
+        storedJson,
         transferDestinationPolicy,
         transferDestinationKeys: transferDestinationPolicy === 'selected' || !isKnownPolicy(transferDestinationPolicy)
             ? asStrArray(transferConfig['destination_keys']) : [],
@@ -167,6 +198,8 @@ export function parseAgentConfig(agent: AgentLike | null | undefined): AgentTool
         googleCalendarKeys: googleCalendarPolicy === 'selected' || !isKnownPolicy(googleCalendarPolicy)
             ? asStrArray(googleConfig['calendar_keys']) : [],
         microsoftCalendarPolicy,
+        calendlyPolicy: parsePolicy(asObject(toolConfigs['calendly_calendar'])['appointment_policy'] ?? 'inherit'),
+        calendlyKeys: asStrArray(asObject(toolConfigs['calendly_calendar'])['appointment_keys']),
         microsoftAccountKeys: microsoftCalendarPolicy === 'selected' || !isKnownPolicy(microsoftCalendarPolicy)
             ? asStrArray(microsoftConfig['account_keys']) : [],
         voicemailMailboxPolicy,
@@ -204,6 +237,18 @@ export function serializeAgentConfig(state: AgentToolState): SerializedAgentConf
     else delete extra['no_input'];
 
     const toolConfigs: Record<string, unknown> = {};
+    if (state.completionDefault || state.completionSelected) {
+        toolConfigs.hangup_call = {
+            ...(state.completionDefault ? { default_next_step: state.completionDefault } : {}),
+            ...(state.completionSelected ? { destination_keys: [...new Set(state.completionDestinationKeys || [])] } : {}),
+        };
+    }
+    if (state.calendlyPolicy && state.calendlyPolicy !== 'inherit') {
+        toolConfigs.calendly_calendar = {
+            appointment_policy: state.calendlyPolicy,
+            appointment_keys: state.calendlyPolicy === 'selected' ? [...new Set(state.calendlyKeys)] : [],
+        };
+    }
     if (state.transferDestinationPolicy !== 'inherit') {
         toolConfigs.transfer = {
             destination_policy: state.transferDestinationPolicy,
@@ -236,13 +281,30 @@ export function serializeAgentConfig(state: AgentToolState): SerializedAgentConf
         };
     }
 
+    let toolsJson = state.inCallTools.length ? JSON.stringify(state.inCallTools) : null;
+    const storedTools = state.storedJson?.tools_json;
+    if (storedTools) {
+        const original = safeParseObject(storedTools);
+        const names = Object.keys(original);
+        if (original.__ava_stored_json__) {
+            if (!state.inCallTools.length) toolsJson = storedTools;
+        } else if (names.length === state.inCallTools.length && names.every(name => state.inCallTools.includes(name))) {
+            toolsJson = storedTools;
+        } else if (state.inCallTools.some(name => Object.prototype.hasOwnProperty.call(original, name))) {
+            toolsJson = JSON.stringify(Object.fromEntries(state.inCallTools.map(name =>
+                [name, Object.prototype.hasOwnProperty.call(original, name) ? original[name] : {}])));
+        } else {
+            toolsJson = JSON.stringify(state.inCallTools);
+        }
+    }
+
     return {
         provider: state.pipeline ? '' : state.provider,
-        tools_json: state.inCallTools.length ? JSON.stringify(state.inCallTools) : null,
+        tools_json: toolsJson,
         mcp_json: state.mcpJsonRaw.trim() || null,
         extra_json: Object.keys(extra).length ? JSON.stringify(extra) : null,
-        tool_configs_json: Object.keys(toolConfigs).length ? JSON.stringify(toolConfigs) : null,
-        hangup_policy_json: state.hangupMarkerStrategy === 'inherit' ? null : JSON.stringify({
+        tool_configs_json: state.storedJson?.tool_configs_json ?? (Object.keys(toolConfigs).length ? JSON.stringify(toolConfigs) : null),
+        hangup_policy_json: state.hangupMarkerStrategy === 'inherit' ? state.storedJson?.hangup_policy_json ?? null : JSON.stringify({
             strategy: state.hangupMarkerStrategy,
             end_call: [...new Set(state.hangupEndCallMarkers.map((marker) => marker.trim()).filter(Boolean))],
         }),
@@ -278,12 +340,21 @@ export function isToolLocked(state: AgentToolState, tool: ToolDef): boolean {
 
 export function isToolChecked(state: AgentToolState, tool: ToolDef): boolean {
     if (isToolLocked(state, tool)) return true;
+    if (tool.source === 'a2a') return [...state.inCallTools, ...state.inCallHttpTools].includes(tool.name);
     if (tool.is_global) return !(state[disableListName(tool)] as string[]).includes(tool.name);
     return (state[ownedListName(tool)] as string[]).includes(tool.name);
 }
 
 export function toggleTool(state: AgentToolState, tool: ToolDef): AgentToolState {
     if (isToolLocked(state, tool)) return state;
+    if (tool.source === 'a2a') {
+        const checked = isToolChecked(state, tool);
+        return {
+            ...state,
+            inCallTools: checked ? state.inCallTools.filter(name => name !== tool.name) : [...state.inCallTools, tool.name],
+            inCallHttpTools: state.inCallHttpTools.filter(name => name !== tool.name),
+        };
+    }
     const listName = tool.is_global ? disableListName(tool) : ownedListName(tool);
     const list = state[listName] as string[];
     const next = list.includes(tool.name) ? list.filter((n) => n !== tool.name) : [...list, tool.name];

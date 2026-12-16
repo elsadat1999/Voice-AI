@@ -19,6 +19,8 @@ from src.providers.google_live import GoogleLiveProvider
 
 def provider(*, enabled=True, vertex=False):
     p = GoogleLiveProvider(GoogleProviderConfig(
+        # Keep this local-cancellation suite independent of the new 3.8 default.
+        llm_model="gemini-2.5-flash-native-audio-preview-09-2025",
         api_key="test", use_vertex_ai=vertex, long_audio_playback_enabled=enabled,
         output_encoding="slin16", output_sample_rate_hz=16000,
     ), AsyncMock())
@@ -667,6 +669,8 @@ async def test_other_continuous_provider_audio_and_fallback_input_are_unchanged(
     e.config.vad.upstream_squelch_enabled = squelch
     if squelch:
         s.vad_state['upstream_squelch'] = {'noise_ema': 100}
+        # Pin classifier availability; optional WebRTC installations fail open.
+        s.upstream_speech_evidence = SimpleNamespace(available=True, observe=lambda *_: False, pause=lambda: None)
     e._maybe_provider_barge_in_fallback = AsyncMock()
     await e.session_store.upsert_call(s)
     if not squelch:

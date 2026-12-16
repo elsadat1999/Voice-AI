@@ -12,17 +12,20 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    ValidationError,
     field_validator,
     model_validator,
 )
-from typing import Dict, Any, Literal, Optional, List
+from typing import Annotated, Dict, Any, Literal, Optional, List, get_args
 import ipaddress
 import re
 import structlog
+from urllib.parse import urlparse
 
 from src.utils.diagnostic_paths import DEFAULT_DIAGNOSTIC_TAP_DIR
 from src.media_transport_capabilities import supports_media_websocket, resolve_media_websocket_control
 from src.fish_audio_url import validate_fish_audio_base_url, validate_fish_audio_ws_url
+from src.utils.provider_catalog import provider_default, provider_voice_ids
 
 # Import configuration helpers (AAVA-40 refactor)
 from src.config.loaders import resolve_config_path, load_yaml_with_env_expansion, load_yaml_with_local_override
@@ -178,6 +181,8 @@ class WebSocketMediaConfig(BaseModel):
     format_policy: Literal["profile"] = "profile"
     fallback_format: Literal["ulaw", "alaw", "slin", "slin16"] = "ulaw"
     control_format: Literal["json", "auto", "plain"] = "json"
+    # Opt-in until provider/pipeline qualification of Asterisk-owned pacing.
+    output_pacing: Literal["legacy", "asterisk"] = "legacy"
     direction: Literal["both"] = "both"
     handshake_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     media_start_timeout_ms: int = Field(default=5000, ge=100, le=60000)
@@ -247,7 +252,40 @@ class WebSocketMediaConfig(BaseModel):
         return self
 
 
-class LocalProviderConfig(BaseModel):
+def provider_settings_payload(cls: type[BaseModel], payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize omitted defaulted strings without changing credential selectors."""
+    selectors = {"api_key", "api_key_file", "api_key_env", "credentials_path", "enabled"}
+    result = dict(payload)
+    for name, field in cls.model_fields.items():
+        if name in selectors or name not in result:
+            continue
+        if isinstance(field.default, str) and field.default and (
+            result[name] is None and type(None) not in get_args(field.annotation)
+            or isinstance(result[name], str) and not result[name].strip()
+        ):
+            result.pop(name)
+    return result
+
+
+def resolve_openai_tts_transport(model: str, transport: str = "auto") -> str:
+    """Shared schema/runtime routing rule, including dated Speech snapshots."""
+    if transport not in {"auto", "speech", "realtime"}:
+        raise ValueError("OpenAI TTS transport must be auto, speech, or realtime")
+    realtime = str(model).strip().lower().startswith("gpt-realtime")
+    effective = ("realtime" if realtime else "speech") if transport == "auto" else transport
+    if (effective == "realtime") != realtime:
+        raise ValueError("OpenAI TTS transport and model are incompatible")
+    return effective
+
+
+class ProviderSettingsModel(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_defaulted_settings(cls, value):
+        return provider_settings_payload(cls, value) if isinstance(value, dict) else value
+
+
+class LocalProviderConfig(ProviderSettingsModel):
     enabled: bool = Field(default=True)
     # base_url is preferred for full agent mode (consistent with other providers)
     # ws_url is kept for backward compatibility with modular providers
@@ -325,7 +363,7 @@ class LocalProviderConfig(BaseModel):
         return self.base_url or self.ws_url or "ws://127.0.0.1:8765"
 
 
-class DeepgramProviderConfig(CloudConnectionConfig):
+class DeepgramProviderConfig(CloudConnectionConfig, ProviderSettingsModel):
     api_key: Optional[str] = None
     api_key_file: Optional[str] = None
     api_key_env: Optional[str] = None
@@ -342,8 +380,13 @@ class DeepgramProviderConfig(CloudConnectionConfig):
     # "flux-general-en" (English) or "flux-general-multi" via the Admin UI
     # dropdown; the provider will add `version: "v2"` and Flux-specific
     # tuning fields automatically.
-    model: str = Field(default="nova-3")
-    tts_model: str = Field(default="aura-asteria-en")
+    model: str = Field(default=provider_default("deepgram", "model"))
+    tts_model: str = Field(default=provider_default("deepgram", "tts_model"))
+    think_model: str = Field(default=provider_default("deepgram", "think_model"))
+    tts_version: Literal["v1", "v2"] = Field(default=provider_default("deepgram", "tts_version"))
+    tts_speed: Optional[float] = Field(default=None, ge=0.5, le=1.5)
+    tts_expressivity: Optional[int] = Field(default=None, ge=-2, le=2, strict=True)
+    language_hints: Optional[List[str]] = Field(default=None, max_length=100)
     # Flux-specific tuning. Only sent in the Settings JSON when the chosen
     # `model` starts with "flux". Defaults match Deepgram's recommendations
     # (eot_threshold=0.7, eager_eot_threshold disabled by default).
@@ -368,6 +411,7 @@ class DeepgramProviderConfig(CloudConnectionConfig):
     input_sample_rate_hz: int = Field(default=8000)
     input_gain_target_rms: int = Field(default=0)
     input_gain_max_db: float = Field(default=0.0)
+    input_gain_noise_floor_rms: int = Field(default=200, ge=0, le=32767)
     continuous_input: bool = Field(default=True)
     output_encoding: str = Field(default="mulaw")
     output_sample_rate_hz: int = Field(default=8000)
@@ -414,8 +458,26 @@ class DeepgramProviderConfig(CloudConnectionConfig):
                 )
         return self
 
+    @model_validator(mode="after")
+    def _validate_tts_family(self) -> "DeepgramProviderConfig":
+        is_flux = self.tts_model.strip().lower().startswith("flux-")
+        if is_flux != (self.tts_version == "v2"):
+            raise ValueError("Deepgram Flux TTS requires tts_version=v2; Aura voices require v1")
+        if self.tts_version == "v1":
+            if self.tts_expressivity is not None:
+                raise ValueError("Deepgram tts_expressivity requires Flux TTS (v2)")
+            if self.tts_speed is not None and self.tts_speed < 0.7:
+                raise ValueError("Deepgram Aura tts_speed must be between 0.7 and 1.5")
+        elif self.tts_speed is not None and abs(self.tts_speed * 20 - round(self.tts_speed * 20)) > 1e-8:
+            raise ValueError("Deepgram Flux tts_speed must use 0.05 increments")
+        if self.language_hints is not None:
+            if not self.language_hints or any(not isinstance(v, str) or not v.strip() for v in self.language_hints):
+                raise ValueError("Deepgram language_hints must contain non-empty language codes")
+            self.language_hints = list(dict.fromkeys(v.strip() for v in self.language_hints))
+        return self
 
-class OpenAIProviderConfig(BaseModel):
+
+class OpenAIProviderConfig(ProviderSettingsModel):
     """# Milestone7: Canonical defaults for OpenAI pipeline adapters."""
     api_key: Optional[str] = None
     api_key_file: Optional[str] = None
@@ -435,18 +497,22 @@ class OpenAIProviderConfig(BaseModel):
     chat_base_url: str = Field(default="https://api.openai.com/v1")
     stt_base_url: str = Field(default="https://api.openai.com/v1/audio/transcriptions")
     tts_base_url: str = Field(default="https://api.openai.com/v1/audio/speech")
-    # Current GA Realtime models (verified against OpenAI's official docs):
-    #   gpt-realtime        — stable conversational (default; what v6.5.3 hotfix flipped to)
-    #   gpt-realtime-1.5    — best audio-in/audio-out quality
-    #   gpt-realtime-2      — reasoning voice model with configurable effort
-    #   gpt-realtime-mini   — cost-optimized
-    realtime_model: str = Field(default="gpt-realtime")
-    chat_model: str = Field(default="gpt-4o-mini")
-    stt_model: str = Field(default="whisper-1")
-    # NOTE: Default to widely-available TTS model to avoid silent-call failures when
-    # accounts don't have access to newer/limited models.
-    tts_model: str = Field(default="tts-1")
-    voice: str = Field(default="alloy")
+    # Model defaults and lifecycle metadata come from the shared provider catalog.
+    realtime_model: str = Field(default=provider_default("openai_realtime", "model"))
+    chat_model: str = Field(default=provider_default("openai", "chat_model"))
+    stt_model: str = Field(default=provider_default("openai", "stt_model"))
+    # Auto preserves the Speech API for explicitly configured legacy/custom
+    # models; selecting a Realtime model opts into the replacement workflow.
+    tts_model: str = Field(default=provider_default("openai", "tts_model"))
+    tts_transport: Literal["auto", "speech", "realtime"] = Field(default=provider_default("openai", "tts_transport"))
+    tts_realtime_base_url: str = Field(default="wss://api.openai.com/v1/realtime")
+    tts_realtime_timeout_sec: float = Field(default=provider_default("openai", "tts_realtime_timeout_sec"), ge=1.0, le=120.0)
+    tts_instructions: Optional[str] = Field(default=None, max_length=16000)
+    reasoning_effort: Optional[Literal["none", "minimal", "low", "medium", "high", "xhigh", "max"]] = Field(default=provider_default("openai", "reasoning_effort"))
+    max_completion_tokens: Optional[int] = Field(default=None, ge=1)
+    temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
+    max_tokens: Optional[int] = Field(default=200, ge=1)
+    voice: str = Field(default=provider_default("openai", "voice"))
     tts_response_format: str = Field(default="wav")
     default_modalities: List[str] = Field(default_factory=lambda: ["text"])
     input_encoding: str = Field(default="linear16")
@@ -463,8 +529,34 @@ class OpenAIProviderConfig(BaseModel):
         deprecated=True,
     )
 
+    @model_validator(mode="before")
+    @classmethod
+    def _preserve_configured_speech_endpoint(cls, value):
+        if not isinstance(value, dict):
+            return value
+        result = provider_settings_payload(cls, value)
+        endpoint = result.get("tts_base_url")
+        custom_speech = isinstance(endpoint, str) and endpoint.rstrip("/") != cls.model_fields["tts_base_url"].default.rstrip("/")
+        if "tts_model" not in result and (result.get("tts_transport") == "speech" or custom_speech and result.get("tts_transport", "auto") != "realtime"):
+            # Existing compatible Speech endpoints must never acquire a remote
+            # Realtime endpoint merely because their model was omitted.
+            result["tts_model"] = "tts-1"
+        return result
 
-class TelnyxLLMProviderConfig(BaseModel):
+    @model_validator(mode="after")
+    def _validate_tts_transport(self) -> "OpenAIProviderConfig":
+        resolve_openai_tts_transport(self.tts_model, self.tts_transport)
+        if "reasoning_effort" not in self.model_fields_set and (
+            urlparse(self.chat_base_url).hostname != "api.openai.com"
+            or self.chat_model != provider_default("openai", "chat_model")
+        ):
+            # Compatibility APIs own their parameter contract. Only an explicit
+            # operator choice may project OpenAI-specific reasoning controls.
+            object.__setattr__(self, "reasoning_effort", None)
+        return self
+
+
+class TelnyxLLMProviderConfig(ProviderSettingsModel):
     """
     Canonical defaults for the Telnyx AI Inference LLM adapter.
 
@@ -483,7 +575,7 @@ class TelnyxLLMProviderConfig(BaseModel):
 
     chat_base_url: str = Field(default="https://api.telnyx.com/v2/ai")
     # Default to a model that supports tool calling reliably on Telnyx.
-    chat_model: str = Field(default="Qwen/Qwen3-235B-A22B")
+    chat_model: str = Field(default=provider_default("telnyx", "chat_model"))
 
     temperature: float = Field(default=0.7)
     max_tokens: Optional[int] = None
@@ -491,7 +583,7 @@ class TelnyxLLMProviderConfig(BaseModel):
     response_timeout_sec: float = Field(default=30.0)
 
 
-class MiniMaxLLMProviderConfig(BaseModel):
+class MiniMaxLLMProviderConfig(ProviderSettingsModel):
     """
     Canonical defaults for the MiniMax LLM pipeline adapter.
 
@@ -511,14 +603,14 @@ class MiniMaxLLMProviderConfig(BaseModel):
     api_key_env: Optional[str] = None
 
     chat_base_url: str = Field(default="https://api.minimax.io/v1")
-    chat_model: str = Field(default="MiniMax-M3")
+    chat_model: str = Field(default=provider_default("minimax", "chat_model"))
 
     temperature: float = Field(default=1.0)
     max_tokens: Optional[int] = None
     response_timeout_sec: float = Field(default=30.0)
 
 
-class GoogleProviderConfig(CloudConnectionConfig):
+class GoogleProviderConfig(CloudConnectionConfig, ProviderSettingsModel):
     api_key: Optional[str] = None
     api_key_file: Optional[str] = None
     api_key_env: Optional[str] = None
@@ -532,10 +624,10 @@ class GoogleProviderConfig(CloudConnectionConfig):
     tts_base_url: str = Field(default="https://texttospeech.googleapis.com/v1")
     llm_base_url: str = Field(default="https://generativelanguage.googleapis.com/v1")
     stt_language_code: str = Field(default="en-US")
-    tts_voice_name: str = Field(default="en-US-Neural2-C")
+    tts_voice_name: str = Field(default=provider_default("google", "tts_voice_name"))
     tts_audio_encoding: str = Field(default="MULAW")
     tts_sample_rate_hz: int = Field(default=8000)
-    llm_model: str = Field(default="models/gemini-1.5-pro-latest")
+    llm_model: str = Field(default=provider_default("google", "llm_model"))
     greeting: Optional[str] = None  # For Google Live API initial greeting
     instructions: Optional[str] = None  # System prompt/instructions for Google Live API
     enabled: bool = Field(default=True)  # Provider enabled flag
@@ -546,7 +638,7 @@ class GoogleProviderConfig(CloudConnectionConfig):
     llm_top_p: float = Field(default=0.95, ge=0.0, le=1.0)  # Nucleus sampling parameter
     llm_top_k: int = Field(default=40, ge=1, le=100)  # Top-k sampling parameter
     thinking_budget: Optional[int] = Field(default=0, ge=-1, le=65536)  # Thinking token budget (0 = disabled for telephony latency)
-
+    thinking_level: Optional[Literal["low", "medium", "high"]] = None
 
     # Google Live VAD / turn-taking tuning (MED-P3). Previously read via getattr with
     # these same defaults but absent from the model, so they were untunable; declare
@@ -574,6 +666,7 @@ class GoogleProviderConfig(CloudConnectionConfig):
     provider_input_sample_rate_hz: int = Field(default=16000)  # Gemini Live input rate
     input_gain_target_rms: int = Field(default=0)
     input_gain_max_db: float = Field(default=0.0)
+    input_gain_noise_floor_rms: int = Field(default=200, ge=0, le=32767)
     output_encoding: str = Field(default="linear16")  # Gemini Live outputs PCM16
     output_sample_rate_hz: int = Field(default=24000)  # Gemini Live native output rate
     output_resampler: Literal["inherit", "linear", "bandlimited"] = Field(default="inherit")
@@ -616,18 +709,21 @@ class GoogleProviderConfig(CloudConnectionConfig):
     # Qualification switch: only the actual Developer API connection uses this.
     long_audio_playback_enabled: bool = Field(default=False)
     long_audio_backlog_sec: float = Field(default=120.0, ge=10.0, le=120.0)
+    # Optional per-response reserve for bursty Google audio. Short responses
+    # flush at generation/turn completion; interruption discards the reserve.
+    playback_prefill_ms: int = Field(default=0, ge=0, le=3000)
     vertex_project: Optional[str] = None  # GCP project ID (GOOGLE_CLOUD_PROJECT)
     vertex_location: str = Field(default="us-central1")  # GCP region (GOOGLE_CLOUD_LOCATION)
 
 
-class GroqSTTProviderConfig(BaseModel):
+class GroqSTTProviderConfig(ProviderSettingsModel):
     """Groq Speech-to-Text (OpenAI-compatible audio/transcriptions + audio/translations)."""
 
     enabled: bool = Field(default=True)
     api_key: Optional[str] = None
     stt_base_url: str = Field(default="https://api.groq.com/openai/v1/audio/transcriptions")
     # Groq STT supported models: whisper-large-v3-turbo, whisper-large-v3
-    stt_model: str = Field(default="whisper-large-v3-turbo")
+    stt_model: str = Field(default=provider_default("groq", "stt_model"))
     language: Optional[str] = None  # ISO-639-1 (e.g., en, tr)
     prompt: Optional[str] = None
     response_format: str = Field(default="json")  # json | verbose_json | text
@@ -636,15 +732,15 @@ class GroqSTTProviderConfig(BaseModel):
     request_timeout_sec: float = Field(default=15.0)
 
 
-class GroqTTSProviderConfig(BaseModel):
+class GroqTTSProviderConfig(ProviderSettingsModel):
     """Groq Text-to-Speech (OpenAI-compatible audio/speech; Orpheus models)."""
 
     enabled: bool = Field(default=True)
     api_key: Optional[str] = None
     tts_base_url: str = Field(default="https://api.groq.com/openai/v1/audio/speech")
     # Groq TTS supported models: canopylabs/orpheus-v1-english, canopylabs/orpheus-arabic-saudi
-    tts_model: str = Field(default="canopylabs/orpheus-v1-english")
-    voice: str = Field(default="hannah")
+    tts_model: str = Field(default=provider_default("groq", "tts_model"))
+    voice: str = Field(default=provider_default("groq", "voice"))
     response_format: str = Field(default="wav")  # Orpheus docs: only supported response_format is wav.
     # Orpheus docs: input max 200 characters; adapter should chunk longer strings.
     max_input_chars: int = Field(default=200, ge=1)
@@ -655,8 +751,19 @@ class GroqTTSProviderConfig(BaseModel):
     chunk_size_ms: int = Field(default=20)
     request_timeout_sec: float = Field(default=15.0)
 
+    @model_validator(mode="after")
+    def _validate_model_voice(self) -> "GroqTTSProviderConfig":
+        voices = provider_voice_ids("groq", self.tts_model)
+        if voices and "voice" not in self.model_fields_set:
+            # A model-only Arabic configuration must not inherit English Hannah.
+            if self.voice not in voices:
+                self.voice = voices[0]
+        if voices and self.voice not in voices:
+            raise ValueError("Groq voice must belong to the selected Orpheus model")
+        return self
 
-class ElevenLabsProviderConfig(BaseModel):
+
+class ElevenLabsProviderConfig(ProviderSettingsModel):
     """ElevenLabs TTS provider configuration.
 
     API Reference: https://elevenlabs.io/docs/api-reference/text-to-speech
@@ -664,16 +771,16 @@ class ElevenLabsProviderConfig(BaseModel):
     enabled: bool = Field(default=True)
     api_key: Optional[str] = None
     # Default voice: Rachel (warm, professional)
-    voice_id: str = Field(default="21m00Tcm4TlvDq8ikWAM")
-    model_id: str = Field(default="eleven_turbo_v2_5")  # Fast, high-quality
+    voice_id: str = Field(default=provider_default("elevenlabs", "voice_id"))
+    model_id: str = Field(default=provider_default("elevenlabs", "model_id"))
     base_url: str = Field(default="https://api.elevenlabs.io/v1")
     # Audio settings
-    output_format: str = Field(default="ulaw_8000")  # ulaw_8000, mp3_44100, pcm_16000, etc.
+    output_format: str = Field(default=provider_default("elevenlabs", "output_format"))  # ulaw_8000, mp3_44100, pcm_16000, etc.
     output_resampler: Literal["inherit", "linear", "bandlimited"] = Field(default="inherit")
     # Voice settings
-    stability: float = Field(default=0.5)
-    similarity_boost: float = Field(default=0.75)
-    style: float = Field(default=0.0)
+    stability: float = Field(default=0.5, ge=0.0, le=1.0)
+    similarity_boost: float = Field(default=0.75, ge=0.0, le=1.0)
+    style: float = Field(default=0.0, ge=0.0, le=1.0)
     use_speaker_boost: bool = Field(default=True)
     # Deprecated compatibility field; ignored by terminal audio drain.
     farewell_hangup_delay_sec: Optional[float] = Field(
@@ -682,8 +789,14 @@ class ElevenLabsProviderConfig(BaseModel):
         deprecated=True,
     )
 
+    @model_validator(mode="after")
+    def _validate_model_settings(self) -> "ElevenLabsProviderConfig":
+        if self.model_id == "eleven_v3" and self.stability not in {0.0, 0.5, 1.0}:
+            raise ValueError("ElevenLabs v3 stability must be 0, 0.5 or 1")
+        return self
 
-class CambAiProviderConfig(BaseModel):
+
+class CambAiProviderConfig(ProviderSettingsModel):
     """CAMB AI TTS provider configuration.
 
     Supports MARS speech models: mars-flash (~150ms latency),
@@ -693,8 +806,8 @@ class CambAiProviderConfig(BaseModel):
     """
     enabled: bool = Field(default=True)
     api_key: Optional[str] = None
-    voice_id: int = Field(default=147320)  # Default CAMB AI voice
-    speech_model: str = Field(default="mars-flash")  # mars-flash, mars-pro, mars-instruct
+    voice_id: int = Field(default=provider_default("cambai", "voice_id"))  # Default CAMB AI voice
+    speech_model: str = Field(default=provider_default("cambai", "speech_model"))  # mars-flash, mars-pro, mars-instruct
     language: str = Field(default="en-us")  # BCP-47 language code
     base_url: str = Field(default="https://client.camb.ai/apis")
     # Output format for streaming TTS
@@ -708,7 +821,7 @@ class CambAiProviderConfig(BaseModel):
     )
 
 
-class FishAudioProviderConfig(BaseModel):
+class FishAudioProviderConfig(ProviderSettingsModel):
     """Fish Audio TTS provider configuration.
 
     Fish Audio streams raw PCM at a requested sample rate, so a telephone call
@@ -727,7 +840,7 @@ class FishAudioProviderConfig(BaseModel):
     # Defaults to base_url with a ws/wss scheme; override to reach a local mock.
     ws_base_url: Optional[str] = None
     # Speech model, sent as the `model` request header.
-    model: str = Field(default="s2.1-pro")  # also: s1, s2-pro, s2.1-pro-free, drama-3-preview
+    model: str = Field(default=provider_default("fishaudio", "model"))  # also: s2.1-pro-free, s2-pro, drama-3, s3-pro; s1 is deprecated
     # Voice model id from the Fish Audio library. The adapter supports the
     # reference_id request form, so a value is required before synthesis.
     reference_id: Optional[str] = None
@@ -798,7 +911,7 @@ def validate_azure_region(region: str) -> str:
     return cleaned
 
 
-class AzureSTTProviderConfig(BaseModel):
+class AzureSTTProviderConfig(ProviderSettingsModel):
     """Microsoft Azure Speech Service - Speech-to-Text provider configuration.
 
     Supports two variants:
@@ -828,7 +941,7 @@ class AzureSTTProviderConfig(BaseModel):
     def _validate_region(cls, v: str) -> str:
         return validate_azure_region(v)
     # API version for Fast Transcription
-    api_version: str = Field(default="2024-11-15")
+    api_version: str = Field(default=provider_default("azure", "api_version"))
     request_timeout_sec: float = Field(default=15.0)
     # VAD end silence timeout for Realtime streaming in milliseconds
     vad_silence_timeout_ms: int = Field(default=300)
@@ -836,7 +949,7 @@ class AzureSTTProviderConfig(BaseModel):
     vad_initial_silence_timeout_ms: int = Field(default=5000)
 
 
-class AzureTTSProviderConfig(BaseModel):
+class AzureTTSProviderConfig(ProviderSettingsModel):
     """Microsoft Azure Speech Service - Text-to-Speech provider configuration.
 
     Uses SSML POST to the Azure TTS REST endpoint.
@@ -852,7 +965,7 @@ class AzureTTSProviderConfig(BaseModel):
     # Override the TTS endpoint URL (defaults to region-derived URL)
     tts_base_url: Optional[str] = Field(default=None)
     # Neural voice name, e.g. "en-US-JennyNeural", "es-ES-AlvaroNeural"
-    voice_name: str = Field(default="en-US-JennyNeural")
+    voice_name: str = Field(default=provider_default("azure", "voice_name"))
     # Base language for xml:lang on <speak> element.
     # If None, auto-derived from voice name (e.g. "en-US-JennyNeural" → "en-US").
     language: Optional[str] = Field(default=None)
@@ -937,6 +1050,10 @@ class MCPServerConfig(BaseModel):
     restart: MCPServerRestartConfig = Field(default_factory=MCPServerRestartConfig)
     defaults: MCPServerDefaultsConfig = Field(default_factory=MCPServerDefaultsConfig)
     tools: List[MCPToolConfig] = Field(default_factory=list)  # optional allowlist; if empty => expose all discovered
+    # When a tool result has isError, give the LLM the server's own error text (trimmed) instead of a generic
+    # line, so it can act on the reason (for example "ask the caller for their name first"). Off by default:
+    # only for servers whose error text is written for the conversation, not raw exception output.
+    share_error_text: bool = Field(default=False)
 
 
 class MCPConfig(BaseModel):
@@ -944,7 +1061,7 @@ class MCPConfig(BaseModel):
     servers: Dict[str, MCPServerConfig] = Field(default_factory=dict)
 
 
-class OpenAIRealtimeProviderConfig(CloudConnectionConfig):
+class OpenAIRealtimeProviderConfig(CloudConnectionConfig, ProviderSettingsModel):
     enabled: bool = Field(default=True)
     api_key: Optional[str] = None
     api_key_file: Optional[str] = None
@@ -965,8 +1082,10 @@ class OpenAIRealtimeProviderConfig(CloudConnectionConfig):
     #   gpt-realtime-1.5    — best audio-in/audio-out quality
     #   gpt-realtime-2      — reasoning voice model with configurable effort
     #   gpt-realtime-mini   — cost-optimized
-    model: str = Field(default="gpt-realtime")
-    voice: str = Field(default="alloy")
+    model: str = Field(default=provider_default("openai_realtime", "model"))
+    voice: str = Field(default=provider_default("openai_realtime", "voice"))
+    input_transcription_model: str = Field(default=provider_default("openai", "stt_model"))
+    reasoning_effort: Optional[Literal["minimal", "low", "medium", "high", "xhigh"]] = None
     base_url: str = Field(default="wss://api.openai.com/v1/realtime")
     instructions: Optional[str] = None
     organization: Optional[str] = None
@@ -977,6 +1096,7 @@ class OpenAIRealtimeProviderConfig(CloudConnectionConfig):
     provider_input_sample_rate_hz: int = Field(default=24000)  # OpenAI Realtime input sample rate
     input_gain_target_rms: int = Field(default=0)
     input_gain_max_db: float = Field(default=0.0)
+    input_gain_noise_floor_rms: int = Field(default=200, ge=0, le=32767)
     output_encoding: str = Field(default="linear16")  # Provider emits PCM16 frames
     output_sample_rate_hz: int = Field(default=24000)
     output_resampler: Literal["inherit", "linear", "bandlimited"] = Field(default="inherit")
@@ -987,23 +1107,61 @@ class OpenAIRealtimeProviderConfig(CloudConnectionConfig):
     egress_pacer_warmup_ms: int = Field(default=320)
     # Optional explicit greeting to speak immediately on connect
     greeting: Optional[str] = None
-    # Optional server-side turn detection configuration
-    # If provided, will be sent in session.update
+    # OpenAI-only turn controls. Keep historical server VAD defaults; inactive
+    # mode values may remain saved, but the provider sends only applicable keys.
     class TurnDetectionConfig(BaseModel):
-        type: str = Field(default="server_vad")
-        silence_duration_ms: int = Field(default=200)
-        threshold: float = Field(default=0.5)
-        prefix_padding_ms: int = Field(default=200)
+        type: Literal["server_vad", "semantic_vad"] = "server_vad"
+        silence_duration_ms: int = Field(default=200, ge=0)
+        threshold: float = Field(default=0.5, ge=0, le=1, allow_inf_nan=False)
+        prefix_padding_ms: int = Field(default=200, ge=0)
+        eagerness: Literal["auto", "low", "medium", "high"] = "auto"
 
     turn_detection: Optional[TurnDetectionConfig] = None
 
+    class NoiseReductionConfig(BaseModel):
+        type: Literal["near_field", "far_field"]
+        strength: Optional[float] = Field(default=None, ge=0, le=1, allow_inf_nan=False)
 
-class GrokProviderConfig(CloudConnectionConfig):
+    # Missing preserves the historical payload; explicit null disables filtering.
+    noise_reduction: Optional[NoiseReductionConfig] = None
+
+    @model_validator(mode="after")
+    def require_ga_for_input_processing(self):
+        if self.api_version.lower() != "ga" and (
+            self.turn_detection is not None and self.turn_detection.type == "semantic_vad"
+            or self.noise_reduction is not None
+        ):
+            raise ValueError("Semantic VAD and noise reduction require api_version=ga")
+        return self
+
+
+class GrokSessionSettings(ProviderSettingsModel):
+    """Optional speech controls shared by YAML validation and the realtime provider."""
+
+    speed: Optional[float] = Field(default=None, ge=0.7, le=1.5, strict=True)
+    reasoning_effort: Optional[Literal["high", "none"]] = None
+    keyterms: Optional[List[Annotated[str, Field(max_length=50, pattern=r"\S")]]] = Field(
+        default=None, max_length=100
+    )
+    language_hint: Optional[str] = Field(default=None, pattern=r"^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$")
+    pronunciation_replacements: Optional[Dict[
+        Annotated[str, Field(pattern=r"\S")], Annotated[str, Field(pattern=r"\S")]
+    ]] = None
+
+    @field_validator("language_hint")
+    @classmethod
+    def require_regional_hint(cls, value):
+        if value and value.lower() in {"es", "pt"}:
+            raise ValueError("Spanish and Portuguese language hints require a region")
+        return value
+
+
+class GrokProviderConfig(CloudConnectionConfig, GrokSessionSettings):
     """Configuration for the xAI Grok Voice Agent realtime provider.
 
     The Voice Agent API is OpenAI-Realtime-compatible at the wire level with
     minor deviations (nested audio.{input,output}.format shape; ``response.text.delta``
-    event naming; 30-min session cap). This config models the xAI-native shape
+    event naming). This config models the xAI-native shape
     directly; the OpenAI provider is NOT reused. See Provider-Grok-Setup.md.
     """
 
@@ -1015,8 +1173,8 @@ class GrokProviderConfig(CloudConnectionConfig):
     api_key_env: Optional[str] = None
     # Connection
     base_url: str = Field(default="wss://api.x.ai/v1/realtime")
-    model: str = Field(default="grok-voice-latest")
-    voice: str = Field(default="eve")  # named: eve|ara|rex|sal|leo, or a custom voice ID
+    model: str = Field(default=provider_default("grok", "model"))
+    voice: str = Field(default=provider_default("grok", "voice"))  # any xAI built-in voice or a custom voice ID
     instructions: Optional[str] = None
     greeting: Optional[str] = None
     # Audio defaults:
@@ -1037,6 +1195,7 @@ class GrokProviderConfig(CloudConnectionConfig):
     target_sample_rate_hz: int = Field(default=8000)
     input_gain_target_rms: int = Field(default=0)
     input_gain_max_db: float = Field(default=0.0)
+    input_gain_noise_floor_rms: int = Field(default=200, ge=0, le=32767)
     # Response shape
     response_modalities: List[str] = Field(default_factory=lambda: ["text", "audio"])
     egress_pacer_enabled: bool = Field(default=False)
@@ -1047,7 +1206,7 @@ class GrokProviderConfig(CloudConnectionConfig):
     # YAML escape hatch for xAI-native tools (file_search, web_search, x_search, mcp).
     # Each entry is sent as-is in session.update.tools, appended after function tools.
     extra_tools: List[Dict[str, Any]] = Field(default_factory=list)
-    # 30-min session cap: warn at this elapsed second count
+    # Operator warning threshold in seconds (0 disables).
     session_warn_after_seconds: int = Field(default=28 * 60)
 
     class TurnDetectionConfig(BaseModel):
@@ -1082,6 +1241,13 @@ class BargeInConfig(BaseModel):
     post_tts_end_protection_ms: int = Field(default=250)
     # Extra protection during the first greeting turn
     greeting_protection_ms: int = Field(default=0)
+    # Engine-gated Google Live sessions with a configured greeting only: substitute
+    # silence for caller input from call start until the first playback, normally the
+    # greeting, begins, for at most this many ms. Caller audio in that interval can
+    # let Google's server VAD cancel the in-progress greeting generation. The bound
+    # keeps a greeting that never arrives from leaving the call deaf to the caller.
+    # 0 disables the guard.
+    pre_greeting_input_suppress_ms: int = Field(default=8000, strict=True, ge=0, le=10000)
     # Provider-owned mode: local VAD fallback for providers whose server-side
     # interruption event may be disabled or unavailable for a given agent.
     provider_fallback_enabled: bool = Field(default=True)
@@ -1158,13 +1324,13 @@ class VADConfig(BaseModel):
     fallback_buffer_size: int = 128000
 
     # Provider-agnostic upstream squelch (helps server-side VAD providers terminate turns in noisy environments).
-    # Applies only to providers that require continuous audio.
+    # AudioSocket only; requires continuous audio and native VAD. RTP/WebSocket bypass this squelch.
     upstream_squelch_enabled: bool = True
     # Base RMS threshold in PCM16 space. Lower values are more permissive (less likely to clip quiet speakers).
     upstream_squelch_base_rms: int = 200
     # Dynamic threshold multiplier: threshold = max(base_rms, noise_floor_rms * noise_factor)
     upstream_squelch_noise_factor: float = 2.5
-    # Exponential moving average factor for noise floor updates (0..1). Higher adapts faster.
+    # EMA factor for non-speech noise updates (0..1); independent speech evidence protects the floor.
     upstream_squelch_noise_ema_alpha: float = 0.06
     # Hysteresis: require N speech frames to enter speaking state, and M silence frames to exit.
     upstream_squelch_min_speech_frames: int = 2
@@ -1225,6 +1391,9 @@ class StreamingConfig(BaseModel):
     # ExternalMedia-specific: safety net timeout (ms) for RTP endpoint establishment.
     # With RTP kick fix, RTP establishes in ~40-50ms. This fallback rarely triggers.
     greeting_rtp_wait_ms: int = Field(default=1000)
+    # Opt-in initial-greeting guard. Zero delay bypasses readiness entirely.
+    greeting_media_ready_delay_ms: int = Field(default=0, strict=True, ge=0, le=2000)
+    greeting_media_ready_timeout_ms: int = Field(default=1000, strict=True, ge=0, le=5000)
     # Egress endianness control for PCM16 slin16 over AudioSocket: 'auto'|'force_true'|'force_false'
     # - auto: derive from inbound probe (current behavior)
     # - force_true: always byteswap outbound PCM16
@@ -1356,6 +1525,9 @@ class AppConfig(BaseModel):
     # P1: profiles/contexts for transport orchestration
     profiles: Dict[str, Any] = Field(default_factory=dict)
     contexts: Dict[str, Any] = Field(default_factory=dict)
+    # Preserve settings from the unreleased integration-panel prototype for rollback.
+    # Named tools are the only executable Pushover configuration.
+    pushover: Dict[str, Any] = Field(default_factory=dict)
     # Tool calling configuration (v4.1)
     tools: Dict[str, Any] = Field(default_factory=dict)
     # In-call HTTP tool definitions (Milestone 24)
@@ -1404,6 +1576,15 @@ class AppConfig(BaseModel):
             logger.debug("Pipeline normalization failed (will be caught by Pydantic)", error=str(e))
             pass
         return data
+
+    @model_validator(mode="after")
+    def _validate_transfer_handoff(self) -> "AppConfig":
+        if self.tools.get("calendly_calendar") is not None:
+            from src.tools.business.calendly_client import validate_config as validate_calendly_config
+            validate_calendly_config(self.tools["calendly_calendar"])
+        from src.tools.handoff_config import validate_handoff_config
+        validate_handoff_config(self.tools)
+        return self
 
     @model_validator(mode="after")
     def _validate_audio_profile_contracts(self) -> "AppConfig":
@@ -1510,6 +1691,8 @@ class AppConfig(BaseModel):
                     )
             stt_options = pipeline.options.get("stt")
             if isinstance(stt_options, dict):
+                if "utterance_buffering" in stt_options and type(stt_options["utterance_buffering"]) is not bool:
+                    raise ValueError(f"pipelines.{pipeline_name}.options.stt.utterance_buffering must be true or false")
                 for option_name, minimum, maximum in (
                     ("segment_energy_threshold", 0, 32767),
                     ("segment_silence_ms", 100, 5000),
@@ -1632,6 +1815,94 @@ def _generate_default_pipeline(config_data: Dict[str, Any]) -> None:
     config_data.setdefault("active_pipeline", pipeline_name)
 
 
+def validate_provider_settings(providers: Any, provider_names=None) -> None:
+    """Validate effective settings without resolving keys or contacting vendors.
+
+    Keep the saved dictionaries intact: defaults and model-only voice inference
+    belong to runtime hydration. Disabled entries may stage future migrations.
+    Canonical OpenAI roles retain their historical shared configuration merge.
+    """
+    from src.config.normalization import ConfigValidationError
+
+    if not isinstance(providers, dict):
+        return
+    common = {
+        "deepgram": DeepgramProviderConfig,
+        "openai": OpenAIProviderConfig, "google": GoogleProviderConfig,
+        "telnyx": TelnyxLLMProviderConfig, "telenyx": TelnyxLLMProviderConfig,
+        "minimax": MiniMaxLLMProviderConfig, "elevenlabs": ElevenLabsProviderConfig,
+        "cambai": CambAiProviderConfig, "fishaudio": FishAudioProviderConfig,
+        "openai_realtime": OpenAIRealtimeProviderConfig, "google_live": GoogleProviderConfig,
+    }
+    role_classes = {
+        ("groq", "stt"): GroqSTTProviderConfig, ("groq", "tts"): GroqTTSProviderConfig,
+        ("azure", "stt"): AzureSTTProviderConfig, ("azure", "tts"): AzureTTSProviderConfig,
+    }
+    for name, raw in providers.items():
+        if provider_names is not None and name not in provider_names:
+            continue
+        if isinstance(raw, BaseModel):
+            raw = raw.model_dump(exclude_unset=True)
+        if not isinstance(raw, dict) or raw.get("enabled") is False:
+            continue
+        key = str(name)
+        role = next((role for role in ("stt", "llm", "tts") if key.endswith(f"_{role}")), None)
+        prefix = key.rsplit(f"_{role}", 1)[0] if role else key
+        kind = str(raw.get("type") or prefix).strip().lower()
+        if kind in {"full", "modular", "stt", "llm", "tts"}:
+            kind = prefix
+        if kind == "deepgram_flux":
+            kind = "deepgram"
+        cls = role_classes.get((kind, role)) or common.get(kind)
+        if cls is None:
+            continue  # Grok uses its dedicated session validator below.
+        payload = dict(raw)
+        if key in {"openai_stt", "openai_llm", "openai_tts"} and kind == "openai":
+            base = providers.get("openai")
+            if isinstance(base, dict) and base.get("enabled") is not False:
+                payload = {**base, **payload}
+        # Credential readiness is a separate operation. Never open a file or
+        # expose credential input through Pydantic errors during an Admin save.
+        payload.pop("api_key", None)
+        try:
+            cls.model_validate(provider_settings_payload(cls, payload))
+        except ValidationError as exc:
+            error = exc.errors(include_input=False)[0]
+            field = str(error["loc"][0]) if error["loc"] else "settings"
+            raise ConfigValidationError(
+                f"providers.{name}.{field}: invalid provider settings ({error['type']})"
+            ) from None
+
+
+def _validate_grok_session_settings(providers: Any) -> None:
+    from src.config.normalization import ConfigValidationError
+
+    if not isinstance(providers, dict):
+        return
+    for name, cfg in providers.items():
+        if not isinstance(cfg, dict) or provider_kind(name, cfg) != "grok":
+            continue
+        # Validate these settings before Admin saves YAML or the engine starts.
+        # Validation locations below stop at field names: dictionary keys can
+        # themselves contain private pronunciation phrases.
+        try:
+            GrokSessionSettings.model_validate(cfg)
+        except ValidationError as exc:
+            error = exc.errors(include_input=False)[0]
+            raise ConfigValidationError(
+                f"providers.{name}.{error['loc'][0]}: {error['msg']}"
+            ) from None
+        unknown = set(cfg) - GrokProviderConfig.model_fields.keys() - {"name", "type", "capabilities"}
+        turn_detection = cfg.get("turn_detection")
+        if isinstance(turn_detection, dict):
+            unknown.update(
+                f"turn_detection.{key}" for key in turn_detection
+                if key not in GrokProviderConfig.TurnDetectionConfig.model_fields
+            )
+        if unknown:
+            logger.warning("Unrecognized Grok configuration keys", provider=name, keys=sorted(map(str, unknown)))
+
+
 def load_config(path: str = "config/ai-agent.yaml") -> AppConfig:
     """
     Load and validate configuration from YAML file.
@@ -1710,12 +1981,15 @@ def load_config(path: str = "config/ai-agent.yaml") -> AppConfig:
     try:
         validate_providers(config_data)
         validate_pipelines(config_data)
+        _validate_grok_session_settings(config_data.get("providers"))
     except ConfigValidationError as e:
         logger.error("Configuration validation failed", error=str(e))
         raise
     
     # Phase 5: Validate and return
     config = AppConfig(**config_data)
+    # Preserve established AppConfig diagnostics (notably audio reset links)
+    # before checking model-dependent provider settings.
     config._legacy_contexts_for_hash = raw_legacy_contexts
     return config
 

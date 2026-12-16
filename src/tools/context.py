@@ -48,6 +48,10 @@ def resolve_scoped_tool_config(
     return {}
 
 
+class StaleToolContextError(RuntimeError):
+    """The captured conversation no longer owns this channel."""
+
+
 @dataclass
 class ToolExecutionContext:
     """
@@ -78,8 +82,14 @@ class ToolExecutionContext:
     
     # Request metadata
     user_input: Optional[str] = None  # Original user utterance
+    user_input_recorded: bool = False  # Trusted caller path already persisted this turn
     detected_intent: Optional[str] = None
     confidence: Optional[float] = None
+    tool_call_id: Optional[str] = None  # Upstream invocation ID; private runtime metadata
+    tool_response_id: Optional[str] = None  # Native parent response, when available
+
+    expected_session: Any = field(default=None, repr=False)
+    recovery_input_fence: Optional[Dict[str, int]] = field(default=None, repr=False)
 
     @staticmethod
     def is_pending_attended_transfer(session: Any) -> bool:
@@ -108,9 +118,15 @@ class ToolExecutionContext:
             raise RuntimeError("SessionStore not available in context")
         
         session = await self.session_store.get_by_call_id(self.call_id)
+        if self.expected_session is not None and session is not self.expected_session:
+            raise StaleToolContextError("Tool context belongs to a retired conversation")
         if not session:
             raise RuntimeError(f"Session not found for call_id: {self.call_id}")
-        
+        from src.core.models import recovery_input_matches
+        if not recovery_input_matches(session, self.recovery_input_fence):
+            raise StaleToolContextError("Recovered transfer was superseded by caller input")
+        if self.expected_session is None:
+            self.expected_session = session
         return session
     
     async def update_session(self, **kwargs):
@@ -131,10 +147,14 @@ class ToolExecutionContext:
         
         session = await self.get_session()
         
-        for key, value in kwargs.items():
-            setattr(session, key, value)
-        
-        await self.session_store.upsert_call(session)
+        from src.core.session_store import SessionStore
+        if isinstance(self.session_store, SessionStore):
+            if not await self.session_store.update_tool_session(session, kwargs):
+                raise StaleToolContextError("Tool context belongs to a retired conversation")
+        else:
+            for key, value in kwargs.items():
+                setattr(session, key, value)
+            await self.session_store.upsert_call(session)
         logger.debug(f"Updated session {self.call_id}: {kwargs}")
 
     async def get_tool_block_response(self, tool_name: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -144,6 +164,9 @@ class ToolExecutionContext:
         """
         try:
             session = await self.get_session()
+        except StaleToolContextError:
+            return {"status": "error", "error_code": "stale_conversation",
+                    "message": "This tool request belongs to a retired conversation.", "will_hangup": False}
         except Exception:
             logger.debug(
                 "Unable to load session while checking pending attended transfer guard for call_id=%s tool=%s",
@@ -152,6 +175,16 @@ class ToolExecutionContext:
                 exc_info=True,
             )
             return None
+
+        if (getattr(session, "audio_diagnostics", None) or {}).get("provider_queue_failed"):
+            # Native OpenAI/Grok adapters invoke tools directly, independently
+            # of the engine event callback. Keep this boundary closed while the
+            # overflow owner flushes media and performs routing-aware teardown.
+            return {
+                "status": "error",
+                "error_code": "provider_audio_queue_overflow",
+                "message": "Provider audio failed; the call is terminating and cannot execute tools.",
+            }
 
         no_input_state = getattr(session, "no_input_state", None) or {}
         if isinstance(no_input_state, dict) and bool(no_input_state.get("announcement_active", False)):
@@ -243,6 +276,12 @@ class PreCallContext:
     # System access
     config: Any = None  # Config dict
     ari_client: Any = None  # ARIClient instance (for hold audio playback)
+
+    pre_call_results: Dict[str, str] = field(default_factory=dict)
+    call_metadata: Dict[str, str] = field(default_factory=dict)
+    execution_results: Dict[str, Any] = field(default_factory=dict)
+    notification_state: Any = None
+
     
     def get_config_value(self, key: str, default: Any = None) -> Any:
         """Get configuration value with dot notation support."""
@@ -308,6 +347,10 @@ class PostCallContext:
     # fields while exposing final selected values to post-call tools.
     call_metadata: Dict[str, str] = field(default_factory=dict)
     
+    execution_results: Dict[str, Any] = field(default_factory=dict)
+    transfer_destination: Optional[str] = None
+    notification_state: Any = None
+
     def to_payload_dict(self) -> Dict[str, Any]:
         """
         Convert context to a dictionary suitable for webhook payloads.

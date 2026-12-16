@@ -5,6 +5,7 @@ This module defines the typed data structures that replace the dict soup
 in the original engine.py implementation.
 """
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Optional, Set, Dict, Any, List, TYPE_CHECKING
 import time
@@ -12,6 +13,18 @@ from datetime import datetime
 
 if TYPE_CHECKING:
     from .transport_orchestrator import TransportProfile as OrchestratorTransportProfile
+    from .upstream_speech_evidence import UpstreamSpeechEvidence
+
+
+def recovery_input_matches(session: Any, fence: Any) -> bool:
+    if fence is None:
+        return True
+    keys = {"pipeline_speech_generation", "pipeline_transcript_generation", "barge_in_count"}
+    return bool(
+        session and isinstance(fence, dict) and set(fence) == keys
+        and not getattr(session, "caller_stasis_ended", False)
+        and all(type(fence[key]) is int and getattr(session, key, None) == fence[key] for key in keys)
+    )
 
 
 @dataclass
@@ -45,6 +58,23 @@ class PlaybackRef:
     media_uri: str
     audio_file: str
     timestamp: float = field(default_factory=time.time)
+    cancel_cleanup_pending: bool = False
+    cancel_notify_no_input: bool = True
+
+
+@dataclass
+class GreetingMediaState:
+    """Ephemeral state owned by one live call, never by a provider turn."""
+
+    inbound_token: Optional[tuple] = None
+    inbound_at: Optional[float] = None  # monotonic; first validated frame for token
+    claimed: bool = False
+    output_token: Optional[tuple] = None
+    phase: str = "new"  # new | waiting | silence | released | timeout | done | cancelled
+    deadline: Optional[float] = None
+    silence_samples: int = 0
+    silence_until: float = 0.0
+    fallback_started: bool = False
 
 
 @dataclass
@@ -106,6 +136,8 @@ class CallSession:
     conversation_state: str = "greeting"  # greeting | listening | processing
     status: str = "initializing"
     last_transcript: Optional[str] = None
+    pipeline_speech_generation: int = 0  # accepted caller speech, including before STT finalizes
+    pipeline_transcript_generation: int = 0
     last_agent_response: Optional[str] = None
     # Resolved caller-inactivity policy and runtime details. The policy is
     # captured per call so a hot reload affects new calls without mutating an
@@ -134,6 +166,14 @@ class CallSession:
     # TTS timing for barge-in/protection windows
     tts_started_ts: float = 0.0
     tts_ended_ts: float = 0.0
+    # Process-local clocks; never restore monotonic values across engine restarts.
+    tts_ended_monotonic: float = 0.0
+    google_playback_drained_monotonic: float = 0.0
+    google_output_emission_end_monotonic: float = 0.0
+    google_output_interrupted: bool = False
+    # Call start on the same process-local clock, for windows that must not move
+    # with wall-clock adjustments. Zero means unknown.
+    start_monotonic: float = 0.0
     # Barge-in detection accumulators
     barge_in_candidate_ms: int = 0
     last_barge_in_ts: float = 0.0
@@ -141,6 +181,8 @@ class CallSession:
     
     # VAD and audio processing state
     vad_state: Dict[str, Any] = field(default_factory=dict)
+    # Runtime-only detector owned by this session; removed with the call. Never persisted.
+    upstream_speech_evidence: Optional["UpstreamSpeechEvidence"] = field(default=None, repr=False, compare=False)
     fallback_state: Dict[str, Any] = field(default_factory=dict)
     enhanced_vad_enabled: Optional[bool] = None
     enhanced_vad_frames: int = 0
@@ -148,9 +190,17 @@ class CallSession:
     last_provider_audio_ts: float = 0.0
     
     # Cleanup and lifecycle
+    conversation_id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    history_call_id: Optional[str] = None
+    completion_action: Dict[str, Any] = field(default_factory=dict)
+    completion_reserved: Optional[bool] = None  # False releases failed intent, retaining audit evidence.
+    handoff_action_id: Optional[str] = None
     cleanup_after_tts: bool = False
     cleanup_in_progress: bool = False
     cleanup_completed: bool = False
+    # Runtime ownership evidence. A fax handoff is not confirmation of receipt.
+    caller_stasis_ended: bool = False
+    fax_handoff: bool = False
     call_outcome: str = ""  # caller_hangup | agent_hangup | transferred | no_input_timeout
     pending_local_channel_id: Optional[str] = None
     pending_external_media_id: Optional[str] = None
@@ -163,6 +213,10 @@ class CallSession:
     connection_audio_playback_id: Optional[str] = None
     connection_audio_media_uri: Optional[str] = None
     connection_audio_started_ts: float = 0.0
+    # Runtime-only resource owners. Each pre-call tool owns only its hold playback.
+    pre_call_hold_audio: Set[Any] = field(default_factory=set, repr=False)
+    voicemail_handoff_id: Optional[str] = None
+    voicemail_handoff_outcome: Optional[str] = None  # pending | confirmed | indeterminate
     created_at: float = field(default_factory=time.time)
     agent_audio_buffer: bytearray = field(default_factory=bytearray)
     last_agent_audio_ts: float = 0.0
@@ -183,6 +237,7 @@ class CallSession:
     # Media path confirmation (first inbound audio frame observed)
     media_rx_confirmed: bool = False
     first_media_rx_ts: float = 0.0
+    greeting_media: GreetingMediaState = field(default_factory=GreetingMediaState)
     streaming_bytes_sent: int = 0
     streaming_fallback_count: int = 0
     streaming_jitter_buffer_depth: int = 0
@@ -216,6 +271,8 @@ class CallSession:
     error_message: Optional[str] = None                              # Error if call failed
     transfer_destination: Optional[str] = None                       # Transfer target if transferred
     
+    notification_state: Any = None  # bounded, in-memory Pushover event ownership
+
     # Pre-call tool results (Milestone 24) - CRM lookup data injected into prompts
     pre_call_results: Dict[str, str] = field(default_factory=dict)  # {variable_name: value}
 

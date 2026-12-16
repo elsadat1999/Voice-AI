@@ -1,6 +1,36 @@
 import { describe, expect, it } from 'vitest';
 
-import { parseAgentConfig, serializeAgentConfig } from './agentToolConfig';
+import { parseAgentConfig, serializeAgentConfig, isToolChecked, toggleTool } from './agentToolConfig';
+
+describe('Calendly appointment policy matches runtime defaults', () => {
+    it('shows and preserves inherited access when no policy is stored', () => {
+        const state = parseAgentConfig({ tools_json: JSON.stringify(['calendly_calendar']) });
+        expect(state.calendlyPolicy).toBe('inherit');
+        expect(serializeAgentConfig(state).tool_configs_json).toBeNull();
+        expect(parseAgentConfig(serializeAgentConfig(state)).calendlyPolicy).toBe('inherit');
+    });
+
+    it('keeps selected-empty access across tool disable, save, reopen and re-enable', () => {
+        const state = parseAgentConfig({ tools_json: JSON.stringify(['calendly_calendar']),
+            tool_configs_json: JSON.stringify({ calendly_calendar: { appointment_policy: 'selected', appointment_keys: [] } }) });
+        state.inCallTools = [];
+        const reopened = parseAgentConfig(serializeAgentConfig(state));
+        expect(reopened.calendlyPolicy).toBe('selected');
+        reopened.inCallTools = ['calendly_calendar'];
+        const enabled = parseAgentConfig(serializeAgentConfig(reopened));
+        expect(enabled.calendlyPolicy).toBe('selected');
+        expect(enabled.calendlyKeys).toEqual([]);
+    });
+
+    it.each(['none', 'selected'])('preserves explicit %s denial instead of inheriting', policy => {
+        const state = parseAgentConfig({ tools_json: JSON.stringify(['calendly_calendar']),
+            tool_configs_json: JSON.stringify({ calendly_calendar: { appointment_policy: policy, appointment_keys: [] } }) });
+        expect(state.calendlyPolicy).toBe(policy);
+        expect(state.calendlyKeys).toEqual([]);
+        expect(JSON.parse(serializeAgentConfig(state).tool_configs_json || '{}').calendly_calendar)
+            .toEqual({ appointment_policy: policy, appointment_keys: [] });
+    });
+});
 
 
 describe('per-agent hangup marker policy', () => {
@@ -228,4 +258,62 @@ describe('per-agent calendar and voicemail resource policies', () => {
             mailbox_policy: 'future_policy', mailbox_key: 'executive',
         });
     });
+});
+
+describe('A2A assignment', () => {
+    it('stores new A2A access in tools_json and preserves inline HTTP configuration', () => {
+        const state = parseAgentConfig({tools_json: JSON.stringify(['hangup_call']), extra_json: JSON.stringify({in_call_http_tools: {inline_lookup: {url: 'https://example.com'}}})});
+        const tool = {name: 'delegate', phase: 'in_call', source: 'a2a'};
+        const selected = toggleTool(state, tool);
+        expect(isToolChecked(selected, tool)).toBe(true);
+        const saved = serializeAgentConfig(selected);
+        expect(JSON.parse(saved.tools_json || '[]')).toEqual(['hangup_call', 'delegate']);
+        expect(JSON.parse(saved.extra_json || '{}').in_call_http_tools).toEqual({inline_lookup: {url: 'https://example.com'}});
+    });
+
+    it('shows and revokes older A2A selections from either list without disturbing HTTP tools', () => {
+        const tool = {name: 'delegate', phase: 'in_call', source: 'a2a'};
+        const state = parseAgentConfig({tools_json: JSON.stringify(['delegate', 'hangup_call']), extra_json: JSON.stringify({in_call_http_tools: ['delegate', 'lookup']})});
+        expect(isToolChecked(state, tool)).toBe(true);
+        const revoked = toggleTool(state, tool);
+        expect(isToolChecked(revoked, tool)).toBe(false);
+        expect(revoked.inCallTools).toEqual(['hangup_call']);
+        expect(revoked.inCallHttpTools).toEqual(['lookup']);
+        const selected = toggleTool(revoked, tool);
+        expect(selected.inCallTools).toEqual(['hangup_call', 'delegate']);
+        expect(selected.inCallHttpTools).toEqual(['lookup']);
+    });
+});
+
+it.each(['tools_json', 'extra_json', 'mcp_json', 'tool_configs_json', 'hangup_policy_json'] as const)(
+    'keeps the opaque %s field when another setting is saved and reloaded', (column) => {
+        const opaque = JSON.stringify({ __ava_stored_json__: '«secret:signed-synthetic-marker»' });
+        const form = parseAgentConfig({ [column]: opaque, provider: 'local' });
+        form.backgroundMusic = column === 'extra_json' ? '' : 'office';
+        const saved = serializeAgentConfig(form);
+        expect(saved[column]).toBe(opaque);
+        expect(serializeAgentConfig(parseAgentConfig(saved))[column]).toBe(opaque);
+    }
+);
+
+it('preserves a reconciled legacy tool map while editing another field', () => {
+    const original = '{"send_email_summary":{"enabled":true}}';
+    const form = parseAgentConfig({ tools_json: original });
+    expect(form.inCallTools).toEqual(['send_email_summary']);
+    form.backgroundMusic = 'lobby';
+    expect(serializeAgentConfig(form).tools_json).toBe(original);
+    form.inCallTools = [];
+    expect(serializeAgentConfig(form).tools_json).toBe('[]');
+    form.inCallTools = ['send_email_summary', 'transfer'];
+    expect(JSON.parse(serializeAgentConfig(form).tools_json!)).toEqual({ send_email_summary: { enabled: true }, transfer: {} });
+    form.inCallTools = ['transfer'];
+    expect(serializeAgentConfig(form).tools_json).toBe('["transfer"]');
+});
+
+it('retains opaque resource restrictions across partial form changes', () => {
+    const stored = JSON.stringify({ __ava_stored_json__: '«secret:signed-synthetic-marker»' });
+    const form = parseAgentConfig({ tool_configs_json: stored });
+    form.googleCalendarPolicy = 'selected';
+    form.googleCalendarKeys = ['example'];
+    expect(serializeAgentConfig(form).tool_configs_json).toBe(stored);
 });

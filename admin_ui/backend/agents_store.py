@@ -1,11 +1,12 @@
 """Agents store — source of truth for agent (context) configuration.
 Write path lives here (admin_ui). The engine reads this DB via src/core/agent_store.py.
 Spec: archived/AVAOperatorVersion.md §3 + 2026-05-23-v1-implementation-spec.md §5."""
-import json, os, re, sqlite3, uuid
+import json, os, re, sqlite3, stat, uuid
 from datetime import datetime, timezone
 
 DB_DEFAULT = "/app/data/operator/agents.db"
 _SLUG_RE = re.compile(r"[^a-z0-9_]+")
+_PRIVATE_MODE = stat.S_IRUSR | stat.S_IWUSR
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agents (
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS agents (
     notes TEXT,
     email_recipient TEXT,
     email_from TEXT,
+    avatar_preset TEXT,               -- UI only: NULL defaults to male
+    avatar_image TEXT,                -- UI only: validated thumbnail data URL
     email_enabled INTEGER             -- tri-state: NULL=inherit, 0=off, 1=on
 );
 CREATE INDEX IF NOT EXISTS idx_agents_slug ON agents(slug);
@@ -52,29 +55,78 @@ def slugify(name: str) -> str:
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
+def _set_private_regular_mode(path: str, *, remove_extra_only: bool) -> None:
+    """Check and chmod the same regular inode without following a replacement symlink."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISREG(mode):
+                private_mode = stat.S_IMODE(mode) & _PRIVATE_MODE if remove_extra_only else _PRIVATE_MODE
+                os.fchmod(fd, private_mode)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+def _drop_extra_mode_bits(path: str) -> None:
+    """Keep only owner read and write on ``path`` when it is an existing regular file.
+
+    Every other bit is removed, including owner execute, setuid, setgid and sticky.
+    Bits are only removed, never added, so a file that is already stricter stays as it is.
+    A path that is missing, is a symlink or is otherwise not a regular file, and a refused
+    chmod, leave the mode unchanged.
+    """
+    _set_private_regular_mode(path, remove_extra_only=True)
+
+def _make_private(path: str) -> None:
+    """Set ``path`` to 0600 when it is an existing regular file.
+
+    A path that is missing, is a symlink or is otherwise not a regular file, and a refused
+    chmod, leave the mode unchanged.
+    """
+    _set_private_regular_mode(path, remove_extra_only=False)
+
 class AgentsStore:
     COLUMNS = ["id","slug","display_name","extension","role_label","provider","voice",
                "greeting","prompt","tools_json","tool_configs_json","hangup_policy_json","mcp_json","audio_profile","extra_json",
                "is_operator_managed","is_active","is_default","source_file",
                "created_at","updated_at","notes",
-               "email_recipient","email_from","email_enabled"]
+               "email_recipient","email_from","email_enabled","avatar_preset","avatar_image"]
 
     def __init__(self, db_path: str = None):
+        """Open or create the store, apply the schema, and set its files to 0600 where chmod is permitted."""
         # Honor AGENTS_DB_PATH so a relocated DB is written/read consistently with
         # the engine reader; falls back to the historical default when unset.
         db_path = db_path or os.getenv("AGENTS_DB_PATH", DB_DEFAULT)
         parent = os.path.dirname(db_path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        self.conn = sqlite3.connect(db_path)
+        # SQLite places the -wal and -shm files next to the resolved file, so work on
+        # that path. The in-memory and empty names have no file at a path the store can
+        # chmod (the empty name opens a temporary database that SQLite manages itself),
+        # and the empty name must not resolve to the working directory.
+        name = os.fsdecode(db_path)
+        real_path = None if name in ("", ":memory:") else os.path.realpath(name)
+        if real_path:
+            # SQLite gives the sidecars it creates the main file's mode, so keep only
+            # owner read and write on an existing file before it connects. A file that
+            # does not exist yet cannot be tightened first.
+            _drop_extra_mode_bits(real_path)
+        # The configured symlink may move after the permission pass. Open the
+        # same resolved target that the permission updates use.
+        self.conn = sqlite3.connect(real_path if real_path is not None else db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
         self._ensure_schema_sync()
-        try: os.chmod(db_path, 0o600)
-        except OSError: pass
+        if real_path:
+            # Set 0600 on the main file and on each sidecar that exists, including
+            # sidecars that SQLite created during open or an earlier version left behind.
+            for path in (real_path, real_path + "-wal", real_path + "-shm"):
+                _make_private(path)
 
     def _ensure_schema_sync(self):
         """Apply additive migrations for existing installs and verify them.
@@ -89,6 +141,9 @@ class AgentsStore:
             existing = {str(r[1]) for r in
                         self.conn.execute("PRAGMA table_info(agents)").fetchall()}
             with self.conn:
+                for column in ("avatar_preset", "avatar_image"):
+                    if column not in existing:
+                        self.conn.execute(f"ALTER TABLE agents ADD COLUMN {column} TEXT")
                 if "email_recipient" not in existing:
                     self.conn.execute("ALTER TABLE agents ADD COLUMN email_recipient TEXT")
                 if "email_from" not in existing:
@@ -104,7 +159,7 @@ class AgentsStore:
 
         required = {
             "email_recipient", "email_from", "email_enabled",
-            "tool_configs_json", "hangup_policy_json",
+            "tool_configs_json", "hangup_policy_json", "avatar_preset", "avatar_image",
         }
         actual = {
             str(r[1]) for r in self.conn.execute("PRAGMA table_info(agents)").fetchall()
@@ -209,7 +264,8 @@ class AgentsStore:
                role_label=None, voice=None, greeting=None, tools_json=None,
                tool_configs_json=None, hangup_policy_json=None, mcp_json=None, audio_profile=None, extra_json=None,
                is_operator_managed=1, source_file=None, notes=None,
-               email_recipient=None, email_from=None, email_enabled=None) -> dict:
+               email_recipient=None, email_from=None, email_enabled=None,
+               avatar_preset=None, avatar_image=None) -> dict:
         slug = slug or slugify(display_name)
         if not slug or not _SLUG_RE.sub("", slug) == slug:
             raise ValueError(f"invalid slug: {slug!r}")
@@ -222,12 +278,12 @@ class AgentsStore:
                 """INSERT INTO agents (id,slug,display_name,extension,role_label,provider,
                    voice,greeting,prompt,tools_json,tool_configs_json,hangup_policy_json,mcp_json,audio_profile,extra_json,
                    is_operator_managed,is_active,is_default,source_file,created_at,updated_at,notes,
-                   email_recipient,email_from,email_enabled)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?,?,?,?)""",
+                   email_recipient,email_from,email_enabled,avatar_preset,avatar_image)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,?,?,?,?,?,?,?,?,?)""",
                 (str(uuid.uuid4()), slug, display_name, extension, role_label, provider,
                  voice, greeting, prompt, tools_json, tool_configs_json, hangup_policy_json, mcp_json, audio_profile, extra_json,
                  is_operator_managed, source_file, now, now, notes,
-                 email_recipient, email_from, email_enabled))
+                 email_recipient, email_from, email_enabled, avatar_preset, avatar_image))
         self._ensure_default_invariant()
         return self.get_by_slug(slug)
 

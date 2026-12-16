@@ -2,6 +2,495 @@
 
 This guide covers upgrading between releases of Asterisk AI Voice Agent.
 
+Read the release-specific compatibility and recovery notes before upgrading.
+The [Admin API changes](#upcoming-admin-api-changes) apply from v7.7.5.
+
+## v7.7.6 to v7.7.7
+
+Use the [7.7.7 upgrade procedure](INSTALLATION.md#upgrade-to-v777-existing-checkout).
+7.7.7 is the last 7.x release. It fixes what the 7.7.6 first hop exposed: the
+Updates page no longer crashes after **Check updates** on servers whose storage
+check reports no warnings (7.7.6 showed "Cannot read properties of undefined
+(reading 'map')" and Prepare for 8.0 became unreachable); the first hop to a 7.7.x
+tag on servers with the containerd image store (Docker 28 and later, FreePBX 17)
+now proceeds with a warning instead of stopping on "External containerd capacity
+is not verified"; a completed command-line update no longer leaves
+`.agent/updates/update.lock` behind; and Prepare for 8.0 gives its server
+observation eight seconds instead of two, so items 3 to 5 no longer report
+"Not observed" on slower hosts. Three contributed fixes ride along: `agent setup`
+no longer strips the quotes from `.env` values it did not change (lines an earlier
+setup run already rewrote are not repaired; check them once by hand), it applies
+the audio transport and AudioSocket port you choose by writing them to
+`config/ai-agent.local.yaml`, and Call History transcript search finds non-English
+text and phrases with quotes.
+
+One default changes: new Deepgram Voice Agent configurations use `gpt-4o-mini` as
+the Think model instead of `gpt-5.6-luna`, which failed on calls that use function
+tools. Configurations that already set `think_model` keep their value; nothing is
+rewritten. If your Deepgram Agent has no explicit `think_model` and you want to
+keep `gpt-5.6-luna`, set it on the provider form before updating.
+
+There is no data migration, no account change and no new service; the Compose
+layout, Agents, Call History and settings are unchanged. The supported major path
+is now **7.x → 7.7.7 → Prepare for 8.0 → 8.0**. Servers already on 7.7.6 update
+from the command line (`agent update --ref v7.7.7`) because the 7.7.6 page usually
+cannot start the update; servers on 7.7.5 or older follow the 7.7.6 section below
+with `v7.7.7` as the target. If the storage check says the filesystem that holds
+`/var/lib` is too small, grow it as described in
+[troubleshooting](BUILD_TROUBLESHOOTING.md#grow-the-filesystem-that-holds-varlib);
+do not move the containerd store. Remaining known limits are listed in the
+[release notes](releases/v7.7.7.md#known-limits).
+
+## v7.7.5 to v7.7.6
+
+Use the [7.7.6 upgrade procedure](INSTALLATION.md#upgrade-to-v776-existing-checkout)
+after publication. The candidate keeps the 7.x Compose layout and does not migrate
+accounts or data or add a service. Preserve the existing private backup and local
+change policies. The supported major path is **7.x → 7.7.6 → Prepare for 8.0 → 8.0**;
+a direct jump from 7.7.5 or older is not the supported path. Older Stable Updates
+pages may offer 8.0 directly once it is published; select **Advanced → release/7.7**
+first. See [Prepare for 8.0](PREPARE_FOR_8.md).
+
+- Updates and rollback measure Docker/storage/capacity and installation ownership
+  before mutation. Web requires Docker 23 or later; update-only requirements do
+  not apply to ordinary service restarts or Local AI rebuilds. Follow an explicit
+  refusal or [ownership recovery](UPGRADE_7_7_6.md#update-file-ownership).
+- Preparation uses seven current checks and a 15-minute saved result. Backup is
+  advisory. A verified host-tool completion record is valid for 24 hours while
+  its source/configuration/runtime selection still matches; own backups remain
+  explicitly unverified. No Web action starts a full backup.
+- `agent prepare-8` checks its executing CLI version. Web checks the matching
+  updater helper’s built-in CLI metadata; it does not require an independently
+  observed host CLI. Until the target release declares readiness, the offer is off.
+- `PATCH /api/agents/{slug}` now returns HTTP 422 and saves nothing for unknown
+  fields or `null` `display_name`/`prompt`. Clients echoing full Agent records must
+  remove read-only fields; omit a field to keep its current value (#916, #917).
+- Configuration export returns HTTP 503 without a ZIP when an existing Agents
+  database cannot be snapshotted safely. Inspect `export_manifest.json` and treat
+  absent Agents data explicitly rather than assuming every export includes it (#924).
+- `barge_in.pre_greeting_input_suppress_ms` holds early caller input until greeting
+  playback, for up to 8000 ms by default (0 disables it). Configure it under
+  **Advanced → Barge-in**; it does not apply to native full-duplex modes (#919).
+- OpenAI Realtime adds opt-in Semantic VAD/eagerness and input noise reduction.
+  Server VAD remains the default. The unsupported Push to Talk option is removed (#927).
+- Local AI TTS is filtered before downsampling, and locally loaded Kokoro models
+  use CUDA when available, with a CPU fallback. The candidate’s actual GPU and
+  handset-quality validation remain [pending in the matrix](baselines/golden/v7.7.6-validation-matrix.md).
+
+There is no carried-over testing waiver or security exception from 7.7.5.
+See the [7.7.6 checklist](RELEASE_CHECKLIST.md#v776-release-gates) and
+[release candidate notes](releases/v7.7.6.md) for outstanding publication gates.
+
+## v7.7.4 to v7.7.5
+
+Use the [v7.7.5 upgrade procedure](INSTALLATION.md#upgrade-to-v775-existing-checkout)
+after the tag and artifacts are published. Stop new admissions, drain calls and
+replace Engine and Admin UI together. Update the host CLI/updater and installed
+Local AI application images with their original profiles; keep models, managed
+credentials, configuration overlays and intentionally stopped services. Hard-refresh
+Admin UI so an old client does not interpret the new credential/API shapes.
+
+- **Call History and private state.** Take coherent snapshots of the actual
+  configured Agent/History stores and integration/privacy state before upgrade.
+  Call History now uses transactional migration bookkeeping, retries concurrent
+  startup and can keep recording compatible columns after an optional migration
+  fails. Required privacy/erasure guards still fail closed. This is not a reason
+  to skip backups or remove the Calendly marker. See [integration backups](INTEGRATION_BACKUPS.md).
+- **Provider/model catalogs.** Explicit operator model/voice pins remain; new
+  provider defaults and optional workflows change. Use the [catalog compatibility
+  guide](Provider-Catalog-Updates.md) and its account/credential qualification
+  limits. Google Extended Thinking has tool restrictions; a setup/API pass is
+  not telephone-call acceptance. Install Kokoro voice/G2P assets before selecting
+  those languages. Retain original Local AI backend flags and model volumes.
+- **CPU Local AI security.** Rebuild installed CPU profiles to receive the
+  `libzstd1` fix for CVE-2026-124851. Both builder/runtime explicitly install it
+  and fail below `1.5.7+dfsg-1+deb13u1`, while retaining glibc/zlib floors. A stale
+  security mirror blocks the build. This does not patch Bookworm services, GPU
+  images or vendored Python dependencies. See [CPU package floors](LOCAL_ONLY_SETUP.md#cpu-image-security-updates).
+- **Inbound inactivity fallback.** Hangup remains the default. An Agent can
+  explicitly route timeout handling to a scoped extension, queue or ring group;
+  changes apply to new calls. Outbound opt-in still hangs up. A missing or deleted
+  destination never fuzzy-matches another route; uncertain handoffs are not
+  replayed and can require PBX inspection. See [Agent controls](AGENTS.md#inbound-inactivity-fallback).
+- **Fax and short acoustic bursts.** Confirmed inbound fax redirects preserve the
+  caller while AVA releases its resources; transferred status does not prove fax
+  reception. Short raw acoustic bursts preserve inbound inactivity budget rather
+  than repeatedly renewing it. Sustained speech and recognized caller turns retain
+  protection. See [FreePBX fax routing](FreePBX-Integration-Guide.md).
+- **Grok calls.** A zero-audio cancelled greeting can retry once after quiet within
+  its original recovery window; a real caller/new response wins. Deferred blind
+  transfer skips duplicate speech only for the same completed, uninterrupted
+  full handoff sentence and still waits for caller-facing audio drain.
+- **Docker cleanup API.** `POST /api/system/docker/prune` returns HTTP 202 and
+  `{job}`, replacing the old synchronous success response. Poll GET on the same
+  route for active/latest progress; reload reconnects to the job. Do not submit a
+  new deletion to recover a lost response. Volumes are protected; timeouts and
+  nonzero exits retain partial results rather than claiming full reclamation.
+  See [cleanup API](contributing/api-reference.md#docker-cleanup-jobs).
+- **Rollback.** Retain the previous coherent image/configuration/database set.
+  Restore compatible Engine/Admin/Local AI together and restore the intended
+  inactivity behavior before downgrading: older engines do not implement fallback.
+  Do not persist signed credential placeholders as real secrets or send the new
+  presence-object API format to an older client/server. Downgrading does not
+  reverse a fax/transfer, cleanup deletion or external side effect. Review the
+  original schema/privacy contracts before restoring old database snapshots.
+
+The maintainer approved a fresh [v7.7.5-only testing waiver](baselines/golden/v7.7.5-validation-matrix.md#scoped-acceptance-of-existing-evidence).
+Live fax, fallback/watchdog, Grok transfer and Docker cleanup gaps remain explicit.
+Required CI, image/security checks and review are not waived. The previous
+security exception does not carry forward. The maintainer separately approved the
+[fresh v7.7.5-only exception](baselines/golden/v7.7.5-validation-matrix.md#approved-v775-only-exception),
+with release-maintainer remediation review due November 29, 2026 or before the
+following stable tag, whichever comes first. The maintainer separately authorized
+merge after final checks/reviews and tag publication only after exact-main
+verification; release workflow/artifact verification remains required.
+Supported trains remain 7.7.x and 7.6.x.
+
+<a id="upcoming-admin-api-changes"></a>
+
+### Admin API and credential compatibility
+
+- Environment clients reading `GET /api/config/env` receive `{"set": true}` for a populated credential and `{"set": false}` for an empty one. An absent variable can still be absent from the response. Read ordinary settings as strings. To preserve a credential, omit it from the patch or echo its presence object. To replace it, send the new string in `POST /api/config/env`. Send JSON `null` to delete a credential. The API rejects the legacy `__DELETE__` string for credentials. Credential file paths remain editable as ordinary strings. If the configuration or credential-reference store cannot be read, the Environment page shows presence for every value. You can still replace or clear a setting while repairing the configuration.
+- Tool and webhook URLs show only their scheme, host and port. Leave a stored URL untouched to keep it, or replace the entire URL. A URL supplied by an environment variable can have no visible origin. Raw Configuration uses signed placeholders for saved values. Renaming, cloning or reordering can preserve a stored credential at its saved destination while the value remains current. Enter a new credential when changing the destination. Reload the editor after a signing-key change. AVA masks passwords in connection URLs. Prompts, greetings, descriptions, lead variables and call metadata otherwise contain operator-supplied text. AVA does not scan that text for arbitrary credentials. Store credentials in their designated fields. Environment settings are classified by name and by password userinfo in connection URLs. Within Agent prompt and greeting text, a space after `«secret:` denotes a literal label, such as `«secret: example»`.
+- To repair a damaged `config/ai-agent.local.yaml`, open **Raw Configuration → Repair override**. The editor retains simple settings it can mask safely. For an ambiguous document, enter a complete replacement override, or `{}` to use the shipped defaults. Saving requires confirmation, validates the resulting configuration and backs up the damaged bytes. Concurrent edits require a reload. For a damaged shipped `config/ai-agent.yaml`, repair that file on the server and reload.
+- Switch backup scripts from `GET /api/config/export` to `POST /api/config/export` with a valid bearer session and the current operator password in the JSON body. Read the password from a protected input. The optional `include_secrets=true` query parameter adds the environment file. Treat every downloaded ZIP as sensitive because operator YAML may also contain credentials. A rejected password returns HTTP 401 and repeated failures can return HTTP 429 with a retry time.
+- Configuration export now fails with HTTP 503 and no ZIP when an existing Agents database cannot be snapshotted. Clients must treat that as backup failure. Successful ZIPs include `export_manifest.json`; inspect `agents.status` instead of assuming that every ZIP includes Agents. A genuinely missing database is reported as `absent`, including in the status header and human-readable metadata. See the [export contract](contributing/api-reference.md#config-apiconfig).
+
+### Login origins and lockout recovery
+
+Behind a reverse proxy, set `AAVA_TRUSTED_PROXIES` to the IP addresses or CIDRs of the proxies that supply the client address. With it unset, login uses the socket peer. If a same-host proxy connects from `127.0.0.1`, every client shares that origin. Once the administrator signs in, strangers using that proxy can also attempt the account’s password during protected mode. Five failures lock the shared account and origin for 15 minutes.
+
+For that topology, configure the proxy to supply the correct `X-Forwarded-For` chain, set `AAVA_TRUSTED_PROXIES=127.0.0.1` and recreate the Admin UI container to load the setting. Uvicorn’s redirects and access logs use `AAVA_TRUSTED_PROXIES` when set, otherwise `FORWARDED_ALLOW_IPS` or its default `127.0.0.1`.
+
+Twenty failed logins to one account within 15 minutes put it in protected mode for 15 minutes. The account can still sign in from an address it used successfully in the past 30 days, subject to that account and address pair’s own five-failure limit. On first login, from a new address, or after 30 days without a successful login from that address, repeated batches of 20 failures every 15 minutes can keep the administrator locked out. Export password retries are counted separately for each signed-in session.
+
+1. Try a known origin, or use a separately configured recovery administrator.
+2. If neither is available, restrict access to the Admin UI to your management connection. Run `docker restart admin_ui` from the host to clear the in-memory limits and preserve the accounts. Sign in before reopening access.
+3. If you also lost the password, follow the host password recovery procedure. [Password Management](../admin_ui/UI_Setup_Guide.md#password-management)
+
+## v7.7.3 to v7.7.4
+
+Use the [v7.7.4 upgrade procedure](INSTALLATION.md#upgrade-to-v774-existing-checkout)
+only after its tag/artifacts are published. Stop new admissions and drain calls
+before replacing Engine and Admin UI together. Rebuild installed Local AI CPU or
+CUDA images with their original profiles; preserve model volumes, managed
+credentials, state backups, configuration overlays and intentionally stopped
+services. Update the host CLI/updater with the release and hard-refresh Admin UI.
+No application database migration or automatic calendar-event backfill is added.
+
+- **Calendar instants and availability.** `Z` and explicit offsets now preserve
+  the supplied instant; naive inputs remain calendar-local. Review custom prompts
+  that appended `Z` to local wall times or discarded offsets. Google/Microsoft
+  slot grids handle repeated/nonexistent DST times and round subminute interval
+  starts up. Google excludes elapsed starts and rejects past bookings. Existing
+  events are not moved. See [datetime compatibility](Google-calendar-tool.md#datetime-contract-and-upgrade-compatibility).
+- **Older title-prefix bookings.** New Google bookings carry a private AVA marker
+  and remain busy after later calls/restarts without changing their titles.
+  Older unmarked bookings need the documented one-time review and busy-prefix
+  title repair in [booking identity and older appointments](Google-calendar-tool.md#booking-identity-all-day-events-and-older-appointments).
+  AVA does not perform that repair automatically. Native free/busy remains a
+  separate operator-selected mode; changing modes affects the whole calendar.
+- **SenseVoice.** Optional Sherpa offline STT supports the documented SenseVoice
+  export and language/ITN controls; it is not a change of default backend.
+  Environment language/ITN edits or removals require Local AI recreation, while
+  model controls follow their apply/verification path. Preserve language, ITN and
+  mode choices when switching or rolling back. See [local model setup](LOCAL_ONLY_SETUP.md#sherpa-onnx-offline-sensevoice-vad-gated-multilingual).
+- **CPU image glibc fix.** Both CPU Local AI stages explicitly install and verify
+  `libc6`/`libc-bin` at `2.41-12+deb13u5` or newer. Rebuild installed CPU profiles
+  with their existing flags; stale mirrors fail closed. Hosted scans removed all
+  28 targeted package/advisory results (14 advisories). This does not fix the
+  Ubuntu GPU image, Bookworm services or vendored packaging-tool findings. See
+  [CPU image security updates](LOCAL_ONLY_SETUP.md#cpu-image-security-updates).
+- **Local AI dependency set.** Shared pins are Torch 2.13.0, TorchAudio 2.11.0,
+  Transformers 5.10.1 and Hugging Face Hub 1.27.0. Optional installs are constrained
+  to this set; retain the original backend flags, including MeloTTS/T-one choices.
+  CUDA Torch/TorchAudio use `cu126` wheels with the retained CUDA 12.4.1 image
+  base. Hosted build/import/linkage checks do not qualify inference on a physical
+  GPU. Check the deployed driver/backend combination before rollout; this release's
+  scoped waiver records hardware acceptance as unverified. See [Local AI dependency compatibility](LOCAL_ONLY_SETUP.md#v774-dependency-and-gpu-compatibility).
+- **Grok configuration.** Provider/Agent editors share 28 built-in voices and
+  retain custom clone IDs. Routing an Agent with a recognized foreign-provider
+  voice falls back to the selected Grok instance's default. Optional speed,
+  reasoning, keyterm, language and pronunciation controls apply to new sessions;
+  explicit model pins remain. Reset/inheritance rules and unsupported legacy
+  turn-detection effects are in [Grok setup](Provider-Grok-Setup.md).
+  Session resumption remains deferred.
+- **Audio, handoff and recovery.** Configured provider input gain is smoothed with
+  a noise floor and peak limiting; an unset/disabled gain remains disabled.
+  Google engine-gated greetings and post-TTS protection follow caller-facing
+  drain. Voicemail distinguishes accepted, rejected and uncertain ARI outcomes;
+  uncertain handoffs must not be blindly replayed. Outbound campaigns with
+  voicemail drop disabled retain that setting and do not play a recording.
+  The outbound campaign feature remains alpha. See [tool lifecycle guidance](TOOL_CALLING_GUIDE.md).
+- **Branch migration and rollback.** Release candidates are validated at an exact
+  main commit; legacy development branches are retired. Follow
+  [testing from source](contributing/testing-from-source.md) for checkout migration.
+  Keep the previous image set and coherent backups. Restore compatible Engine,
+  Admin and changed Local AI images together; remove unsupported optional Grok
+  fields and restore saved SenseVoice/backend settings when reverting. Rollback
+  does not undo calendar writes, title repairs or external handoffs, and reverting
+  Local AI dependencies restores their earlier security exposure.
+
+The supported trains remain 7.7.x and 7.6.x. Existing evidence is reused under the
+fresh [v7.7.4-only testing waiver](baselines/golden/v7.7.4-validation-matrix.md#scoped-acceptance-of-existing-evidence).
+Required CI/security checks remain mandatory. The approved
+[v7.7.4-only security exception](baselines/golden/v7.7.4-validation-matrix.md#v774-only-security-exception)
+records the remaining findings, exposure controls and release-maintainer
+remediation review due 2026-11-29 or before the next stable tag, whichever comes
+first. This is not package remediation, and the historical v7.7.3 approval is not
+carried forward. v7.7.4 was subsequently published from `329661ea`; its
+[release record](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases/tag/v7.7.4)
+records the later tag authorization and artifact verification.
+
+## v7.7.2 to v7.7.3
+
+Use the [published v7.7.3 upgrade](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.3/docs/INSTALLATION.md#upgrade-to-v773-existing-checkout). Stop new PBX admissions and drain calls before replacing services.
+Update the Engine and Admin UI together, the host CLI/updater with the release,
+and installed CPU or CUDA Local AI images using their original profiles. Retain
+model volumes, managed credentials, Agents, configuration overlays, and stopped
+optional services. Hard-refresh the browser after the Admin UI rebuild.
+
+- **Transfer behavior.** An answered destination that hangs up before acceptance
+  now returns the caller to the AI. Deferred full-agent transfers without a
+  configured handoff announcement commit after four seconds without reply audio.
+  This timer also arms after failed tool-result delivery. Caller speech and
+  barge-in affect the timer. For slow first-audio providers, raise
+  `tools.transfer.deferred_silent_commit_timeout_sec`; `0` disables it. Once
+  reply audio starts, an unfinished reply without barge-in can still remain
+  armed. See the [watchdog rules](Configuration-Reference.md#deferred-transfer-silent-reply-timeout-toolstransfer).
+- **Announcement voices.** `tools.attended_transfer.tts_provider` optionally selects
+  a configured pipeline TTS component, with `tts_options` for voice/language.
+  Restart the Engine after adding or changing provider configuration. A selected
+  provider fails closed when unavailable; preparation failure before dialing
+  leaves the caller with the AI. `ai_briefing` still needs Local AI LLM capability
+  and can fail after the destination answers. Language options are provider-specific.
+  Caller-name/reason placeholders use only the caller-stated values supplied by
+  the model; the default announcement is unchanged. Retain transfer templates
+  and review their privacy implications. See [attended transfers](Configuration-Reference.md#attended-transfer-toolsattended_transfer).
+- **Recording access.** Authenticated downloads and playback use the same WAV
+  representation. Discovery rejects symlinks and ambiguous exact-ID matches.
+  Operators using symlinked paths inside the recording tree need a direct
+  read-only mount of the real files. Resolve duplicate ID associations, retry changing
+  files after recording finishes, and note the 256 MiB source limit. History
+  deletion does not erase the Asterisk files. There is no recording-catalog or
+  database migration. See [recording access](ADMIN_UI_GUIDE.md#call-recording-playback-and-download).
+- **Admin recovery.** Lost Save/Apply or update responses can mean an accepted
+  operation. Use Refresh status or Recent Runs to reconcile it before another
+  write. Drafts and accepted job IDs are preserved where supported. Navigation
+  discards obsolete responses rather than letting them overwrite the current view.
+- **Image and development dependencies.** WebSockets 17.4 requires the updated
+  Engine and Local AI packages. The CUDA image now bundles Python 3.11.15 while
+  retaining CUDA 12.4.1/cuDNN. Rebuild it with the original backend/architecture
+  flags and preserve models. Physical-GPU inference is not established by the
+  hosted build. Frontend source development uses Node 22, minimum 22.12 and below
+  23, React 19 and clean typechecking. Docker supplies Node; operators need no
+  host Node upgrade for the container deployment. See [Local AI](LOCAL_ONLY_SETUP.md)
+  and [React migration](contributing/reviews/REACT_19_MIGRATION.md).
+- **Rollback.** Keep the pre-upgrade image set and coherent state backups. Restore
+  Engine, Admin and any changed Local AI images together, and preserve the saved
+  configuration. Remove newly introduced optional transfer keys before running
+  an older runtime when required. Rollback does not reverse an external transfer
+  or delete recordings already downloaded. The recording/UI changes add no data
+  migration; earlier-release privacy and Agent schema requirements still apply.
+
+The 7.7.x and 7.6.x support trains continue. Existing validation is recorded by
+revision in the [v7.7.3 matrix](baselines/golden/v7.7.3-validation-matrix.md).
+The [v7.7.3-only security exception](baselines/golden/v7.7.3-validation-matrix.md#v773-only-security-exception)
+records the remaining dependency and Bookworm findings, exposure limits and
+follow-up deadline.
+
+## v7.7.1 to v7.7.2
+
+Use the [published v7.7.2 upgrade](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.2/docs/INSTALLATION.md#upgrade-to-v772-existing-checkout). Drain calls and update Engine and Admin UI
+together. Use the target CLI and updater for updated build and recovery behavior.
+Keep saved provider selections, transport and Audio Profile settings, models,
+configuration overlays and intentionally stopped services.
+
+- **Build and recovery.** Use the active Docker context's built-in builder or
+  an explicitly selected `BUILDX_BUILDER`. Preserve Compose files, profiles and
+  project across build and startup. The helper scopes the Bake entitlement
+  retry to selected services. On success, startup uses `--no-build --pull never`.
+  For existing checkouts and older helpers, see [build recovery](BUILD_TROUBLESHOOTING.md)
+  and [legacy Compose instructions](CLI_TOOLS_GUIDE.md#standalone-compose-and-older-helpers).
+- **Security.** Use the v7.7.2 Engine image for the patched Python dependencies.
+  If you run CPU Local AI, update that image using the same build profile to
+  receive Debian's `zlib1g` fix. Keep intentionally stopped services stopped.
+  See the [Bookworm exception](baselines/golden/v7.7.2-validation-matrix.md#bookworm-exception-for-v772)
+  for the remaining exposure in the Engine, Admin UI and updater images.
+- **First-call setup.** `install.sh --ui` bootstraps management. The wizard saves
+  non-secret progress separately in `data/operator/onboarding.json`. Existing
+  Agents and pending legacy migration are preserved. Older versions ignore the
+  progress file. Keep configuration backups for recovery from partial saves.
+  See [First successful call](FIRST_CALL.md) for custom Stasis, remote media
+  and PBX routing instructions.
+- **A2A.** Rebuild the Engine to include the new SDK. A2A is optional, in-call,
+  and assigned per Agent. Back up private managed credentials and their
+  configuration references together. When reverting to an older runtime,
+  retain the backup and remove unsupported A2A configuration and assignments
+  from the active configuration if required. A local rollback does not undo
+  remote tasks. See [A2A setup and credential cleanup](A2A-Agent-Tool.md).
+- **Media.** AudioSocket squelch recovers first-frame speech with call-local
+  speech detection. Media WebSocket pacing remains `legacy` unless an operator
+  opts into `asterisk` on a qualified setup. Restore the saved pacing choice
+  during rollback. OpenAI audio-tail admission respects interruption and
+  completion ownership. See [media qualification](ISSUE_808_TESTING.md).
+- **Calendar and YAML.** An identical in-process retry of an uncertain Microsoft
+  create reuses the transaction ID and reads back the event before confirming it.
+  After a restart,
+  the same call ID and arguments can reproduce the transaction ID, but a new
+  create attempt lacks the in-process readback. Follow the
+  [restart recovery guide](Microsoft-calendar-tool.md#failures-concurrency-and-restart-recovery)
+  before retrying an uncertain booking. The Admin writer preserves local YAML
+  comments when it can verify the round trip, with documented plain-dump
+  fallback cases.
+
+Supported trains remain 7.7.x and 7.6.x. Existing verification is scoped by
+revision and configuration in the [v7.7.2 matrix](baselines/golden/v7.7.2-validation-matrix.md).
+
+## v7.7.0 to v7.7.1
+
+This historical release added recovery and reliability work, local transcription,
+and template-editor capabilities. Use the [published v7.7.1 guide](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/blob/v7.7.1/docs/INSTALLATION.md#upgrade-to-v771-existing-checkout)
+for that version's pinned instructions.
+
+### Upgrade, images and persistent state
+
+Drain calls and prevent new PBX admissions before upgrading. Update Engine
+and Admin UI together, replace the host CLI/updater image, and update Local AI
+when installed/selected. Its batch worker, protocol and optional Faster-Whisper
+image packaging changed; retain build flags, model volumes and intentionally
+stopped optional services. Hard-refresh browser assets after Admin replacement.
+
+The new CLI/updater journals unfinished Docker work, retries at the same Git
+revision, builds before recreation, and scopes the Compose/Bake host-network
+entitlement fallback. Source revision, installed CLI, updater image and Docker
+plugin versions are distinct. An old binary/image does not gain the fix from
+new source alone. Use the target release CLI/pinned recovery script or the
+[manual helper/Bake procedure](CLI_TOOLS_GUIDE.md#manual-builds-on-affected-composebuildx-versions).
+Failed or unknown health on a running engine and unmapped database overrides
+intentionally block automatic changes. Inference-only hosts require verified
+remote drain before any explicit runtime override. Preserve the original
+pre-advance update job/backup; a later retry can already point at the new source.
+
+Call History adds the internal `calendly_erasure_required` column with a
+conservative default for old rows/writers. Current writers use adapter footprints
+for new rows, so unused installations do not accumulate new Calendly cleanup.
+Required privacy migration fails closed. Opening older Calendly journals
+backfills `calendly.db.configured`, retained through disconnect/journal absence.
+Back up the actual History database, erasure queue, adapter journal/marker,
+managed secrets and configuration coherently. An adapter snapshot alone is not
+the complete recovery set. Never delete the marker, drop the flag or restore an
+older booking journal merely to roll back application code. See
+[integration backups](INTEGRATION_BACKUPS.md) and [booking providers](Appointment-booking-providers.md).
+
+### Configuration and operator-visible changes
+
+- [Local transcription](OpenAI-Compatible-Transcription.md) is optional and
+  fails closed without separate speech credentials. Recreate Admin after setting
+  them and match Local AI WebSocket authentication. No transcription UI or cloud
+  fallback is added; subtitles use synthetic whole-file timing.
+- [HTTP template validation](HTTP-Tool-Templates.md) checks enabled tools before
+  staging/saving. Initial startup omits definitely invalid HTTP tools with safe
+  diagnostics; valid tools still start. Invalid reloads retain the prior generation,
+  and invalid Agent-inline templates retain fail-closed Agent policy. Review and
+  fix templates rather than assuming old malformed JSON will still dispatch.
+- HTTP `{transcript_json}` is an invocation-local snapshot independent of summary
+  enablement. Pushover text has a different variable catalog; HTTP JSON placeholders
+  are not supported there. Synthetic previews do not resolve secrets, generate
+  summaries, send tests or establish receiver-side success.
+- The modular Google LLM default becomes `models/gemini-3.8-flash` when omitted.
+  Explicit saved selections remain; native Google Live defaults and Audio Profiles
+  are unchanged. Sampling/candidate normalization and complete-answer selection
+  are model-specific; see [provider controls](ADMIN_UI_GUIDE.md#providers).
+- OpenAI-compatible streaming excludes pre/post-call tools. Ollama retains the
+  resolved system prompt in bounded long-history requests. Neither is a new
+  provider/transport qualification.
+- Local Full waits for the exact Asterisk farewell playback's terminal state;
+  `done` can include stopped/canceled playback and is not proof of audibility.
+  Google Live can recover a pre-connection attended-transfer failure after the
+  original tool response. Initiation is not completion. Strict two-attempt
+  policy, physical-extension acceptance and the original #793 PBX cause remain
+  follow-up; no automatic retry or general after-human-transfer hook is added.
+
+### Acceptance and rollback limits
+
+The maintainer explicitly approved a fresh v7.7.1 waiver of additional deployment,
+runtime, live-call and upgrade testing, including exact-candidate call acceptance
+and the successful-call baseline requirement. Existing evidence and unverified
+cases remain labelled as such in the [validation matrix](baselines/golden/v7.7.1-validation-matrix.md).
+Required CI, automated checks, reviews and security assessment are not waived.
+This waiver applied specifically to v7.7.1.
+
+Keep current state/models/credentials when reverting code or images. Reconcile
+uncertain external writes with staff before any data recovery; restoring local
+state cannot prove that a remote booking or notification never happened. Supported
+release trains remain 7.7.x and 7.6.x; this patch does not end 7.6.x support.
+
+## v7.6.4 to v7.7.0
+
+v7.7.0 adds Calendly booking, named Pushover tools, in-call HTTP summaries,
+opt-in Teams meetings, refreshed Agents/Tools editors, endpoint discovery,
+greeting readiness, and transfer/pipeline fixes. This is additive functionality;
+existing provider, model, transport, Audio Profile and saved Agent defaults remain.
+
+### Upgrade and persistent state
+
+Drain calls and follow the [pinned upgrade path](INSTALLATION.md#upgrade-to-v770-existing-checkout).
+Rebuild/recreate `ai_engine` and `admin_ui`, then hard-refresh browsers.
+Local AI source/dependencies are unchanged from v7.6.4; preserve its profile/models.
+The standalone Admin backend now requires Python 3.11, matching the primary image.
+Admin WebSockets remains direct even with ambient proxies; Engine/Local AI
+WebSocket versions are not upgraded by that Admin-only dependency change.
+
+Unlike v7.6.4, this release has additive state:
+- Agent initialization adds nullable `avatar_preset` and `avatar_image` columns.
+  Appearance is SQLite data, not voice selection or runtime YAML.
+- Calendly adds `data/operator/calendly.db` and a protected token. Preserve
+  replay/duplicate barriers and pending Call History erasure work.
+- Named Pushover tools reference private immutable files under `secrets/`.
+
+Back up actual SQLite paths coherently, credentials, configuration and overlays.
+Use the target CLI/recovery script and [integration backup instructions](INTEGRATION_BACKUPS.md).
+The backup-safety prerequisite merged in PR #775 (`8c336951`) and is included in v7.7.0.
+Custom mounts and unsupported host SQLite require a verified manual snapshot.
+
+### Operator workflows and limits
+
+- [Agents](AGENTS_EXPERIENCE_ROLLOUT.md): cards/list and a routed editor preserve
+  unsaved edits; saves PATCH changed fields only. Existing browser tabs need refresh.
+- Tools: **Update tool** stages HTTP/native edits; **Save & Apply** saves/publishes
+  new-call generations. Active calls retain their captured settings.
+- [Calendly](Calendly-calendar-tool.md): explicitly assigned, disabled until setup,
+  one account and qualified one-to-one appointments. Slot selection, canonical recap
+  and fresh approval precede submission; uncertain writes never replay. Subsequent
+  cancellation/rescheduling remains in Calendly/staff.
+- [Pushover](Pushover.md): named phase tools, recipient rows, explicit tests,
+  one summary per invocation and per-recipient outcomes. API acceptance does not
+  establish phone display; overlapping groups can duplicate delivery.
+- [In-call summaries](In-Call-Summaries.md): selected LLM and AVA conversation so far.
+  Invoke before transfer when needed. No general post-human-transfer hook is added.
+- [Teams](Microsoft-calendar-tool.md): opt-in calendar-backed meetings preserve
+  ownership, ETags and generated meeting content. Join readiness, invitation delivery
+  and RSVP acceptance are separate observations.
+- [ARI discovery](ARI-Endpoint-Discovery.md): only reviewed candidates are staged;
+  no automatic PBX extension creation or Agent permission expansion.
+- Greeting readiness defaults disabled. Google's separate `playback_prefill_ms`
+  defaults zero and trades latency for buffering; neither repairs missing inbound media.
+
+### Rollback and acceptance
+
+Keep current databases, credentials and booking journal while reverting application
+images. Never remove avatar columns or automatically restore an older journal.
+Pause booking, remove unsupported tool/policy references before older code starts,
+and reconcile remote activity before any data restore. Old UI ignores appearance;
+return to `/agents` if a new editor deep link is unavailable.
+
+The maintainer accepted existing evidence and waived additional deployment,
+runtime/live-call and upgrade testing. Automated gates remain required. Teams and
+other unqualified lanes are not relabelled as passes; see the [v7.7.0 matrix](baselines/golden/v7.7.0-validation-matrix.md).
+The approved support transition retains 7.6.x/7.7.x; 7.5.x support ends only when
+v7.7.0 is published. Dated metadata stages the release, not publication.
+
 ## v7.6.3 to v7.6.4
 
 v7.6.4 contains HTTP-tool template hardening, farewell/transfer recovery fixes,
@@ -975,10 +1464,11 @@ curl http://localhost:15000/health
 
 For any version upgrade:
 
-1. **Backup** your `.env`, `config/ai-agent.yaml`, and `config/ai-agent.local.yaml`
-2. **Pull** the latest code: `git pull` (or use `agent update` which handles backup/restore automatically)
-3. **Run preflight**: `sudo ./preflight.sh --apply-fixes`
-4. **Rebuild**: `docker compose -p asterisk-ai-voice-agent up -d --build --force-recreate`
-5. **Verify**: `agent check` and make a test call
+1. **Prepare** a maintenance window: pause/reroute new PBX calls and drain existing calls. Record the current Git/CLI versions, local changes, Compose files/project, running services, and the release you intend to install. Read that release's migration/rollback boundaries.
+2. **Back up** configuration, users, overlays, managed secrets and coherent SQLite snapshots of the actual Agent/History/integration paths, including any environment overrides. Live DB/WAL file copies are not coherent backups. Prefer a release CLI/updater containing the required backup fixes; see [installation backup prerequisites](INSTALLATION.md#upgrade-to-v770-existing-checkout).
+3. **Update** using `agent update --plan --ref <release>` followed by `agent update --ref <release>`, or fetch and fast-forward to the chosen release after preserving local edits. Do not use destructive reset/clean commands as a routine upgrade step.
+4. **Run preflight**: `sudo ./preflight.sh --apply-fixes` and resolve failures.
+5. **Build, then recreate** only the affected services. Use the [manual Compose/Bake procedure](CLI_TOOLS_GUIDE.md#manual-builds-on-affected-composebuildx-versions) when not using the updater; keep stopped optional services stopped and use the same Compose files/project for both steps.
+6. **Verify**: `agent check`, service readiness, a hard-refresh of Admin UI, and a test call. Keep the original backups until validation is complete. A retry at the same Git commit may still require unfinished Docker actions.
 
 For detailed release notes, see [CHANGELOG.md](../CHANGELOG.md).

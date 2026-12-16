@@ -1,11 +1,14 @@
 import axios from 'axios';
 import { toast } from 'sonner';
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
+import { useAsyncScope } from '../../hooks/useAsyncScope';
 import { useConfirmDialog } from '../../hooks/useConfirmDialog';
-import { Save, Eye, EyeOff, RefreshCw, AlertTriangle, AlertCircle, CheckCircle, XCircle, Loader2, Cpu, Server, Settings } from 'lucide-react';
+import { Save, RefreshCw, AlertTriangle, AlertCircle, CheckCircle, XCircle, Loader2, Cpu, Server, Settings } from 'lucide-react';
 import { ConfigSection } from '../../components/ui/ConfigSection';
 import { ConfigCard } from '../../components/ui/ConfigCard';
 import { FormInput, FormLabel, FormSelect, FormSwitch } from '../../components/ui/FormComponents';
+import { SecretInput } from '../../components/ui/SecretInput';
+import { envString, envStrings, hasEnvValue, isSecretMarker, type EnvValue } from '../../utils/envValue';
 import { Link } from 'react-router-dom';
 import {
     getOutboundPbxTypeOptions,
@@ -13,6 +16,7 @@ import {
 } from '../../utils/outboundPbx';
 
 import { useAuth } from '../../auth/AuthContext';
+import { KOKORO_LANGUAGE_OPTIONS, kokoroLanguageForVoice, kokoroVoiceOptions } from '../../config/kokoroVoices';
 
 const PROVIDER_CREDENTIAL_TYPES: Record<string, string[]> = {
     openai_realtime: ['api-key'],
@@ -21,6 +25,13 @@ const PROVIDER_CREDENTIAL_TYPES: Record<string, string[]> = {
     elevenlabs_agent: ['api-key', 'agent-id'],
     grok: ['api-key'],
 };
+// Additional server-classified credential aliases use the same control in Other Variables.
+const managedSecretKeys = new Set([
+    'ASTERISK_ARI_PASSWORD', 'HEALTH_API_TOKEN', 'OPENAI_API_KEY', 'GROQ_API_KEY', 'DEEPGRAM_API_KEY',
+    'GOOGLE_API_KEY', 'TELNYX_API_KEY', 'RESEND_API_KEY', 'ELEVENLABS_API_KEY', 'XAI_API_KEY',
+    'GOOGLE_APPLICATION_CREDENTIALS', 'SMTP_PASSWORD', 'LOCAL_WS_AUTH_TOKEN', 'KROKO_API_KEY',
+    'KOKORO_API_KEY', 'JWT_SECRET', 'VICIDIAL_API_PASS',
+]);
 const MODULAR_PROVIDER_KEY_RE = /_(stt|llm|tts|vad)$/;
 
 interface PerInstanceCredentialRow {
@@ -34,55 +45,32 @@ interface PerInstanceCredentialRow {
     uploadedAt?: number;
 }
 
-type EnvTab = 'ai-engine' | 'local-ai' | 'system';
+type ApplyStep = { service: string; method: string; endpoint: string };
 
-// SecretInput defined OUTSIDE EnvPage to prevent re-creation on every render
-const SecretInput = ({ 
-    label, 
-    placeholder,
-    value,
-    onChange,
-    showSecret,
-    onToggleSecret
-}: { 
-    label: string;
-    placeholder?: string;
-    value: string;
-    onChange: (value: string) => void;
-    showSecret: boolean;
-    onToggleSecret: () => void;
-}) => (
-    <div className="relative">
-        <FormInput
-            label={label}
-            type={showSecret ? 'text' : 'password'}
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            placeholder={placeholder}
-        />
-        <button
-            type="button"
-            onClick={onToggleSecret}
-            aria-label={showSecret ? 'Hide value' : 'Show value'}
-            className="absolute right-3 top-[38px] text-muted-foreground hover:text-foreground"
-        >
-            {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-        </button>
-    </div>
-);
+type EnvTab = 'ai-engine' | 'local-ai' | 'system';
 
 const EnvPage = () => {
     const { confirm } = useConfirmDialog();
     const { token, loading: authLoading } = useAuth();
-    const [env, setEnv] = useState<Record<string, string>>({});
+    const { isMounted, beginRead, cancelRead } = useAsyncScope();
+    const authScope = useMemo(() => ({ token, authLoading }), [token, authLoading]);
+    const currentAuth = useRef(authScope);
+    const operation = useRef<object | null>(null);
+    const [operationBusy, setOperationBusy] = useState(false);
+    const [statusKnown, setStatusKnown] = useState(false);
+    const [savedEnv, setSavedEnv] = useState<Record<string, EnvValue>>({});
+    const [changes, setChanges] = useState<Record<string, string>>({});
+    const [secretChanges, setSecretChanges] = useState<Record<string, string>>({});
+    const env = useMemo(() => ({ ...envStrings(savedEnv), ...changes }), [savedEnv, changes]);
     const [loading, setLoading] = useState(true);
+    const configuredSenseVoiceLanguage = (env['SHERPA_SENSE_VOICE_LANGUAGE'] || 'auto').trim().toLowerCase();
+    const displayedSenseVoiceLanguage = ['auto', 'zh', 'en', 'ja', 'ko', 'yue'].includes(configuredSenseVoiceLanguage) ? configuredSenseVoiceLanguage : 'auto';
     const [saving, setSaving] = useState(false);
-    const [showSecrets, setShowSecrets] = useState<Record<string, boolean>>({});
     const [ariTestResult, setAriTestResult] = useState<{success: boolean; message?: string; error?: string; asterisk_version?: string} | null>(null);
     const [ariTesting, setAriTesting] = useState(false);
     const [pendingRestart, setPendingRestart] = useState(false);
     const [restartingEngine, setRestartingEngine] = useState(false);
-    const [applyPlan, setApplyPlan] = useState<Array<{ service: string; method: string; endpoint: string }>>([]);
+    const [applyPlan, setApplyPlan] = useState<ApplyStep[]>([]);
     const [changedKeys, setChangedKeys] = useState<string[]>([]);
     const [showAdvancedKokoro, setShowAdvancedKokoro] = useState(false);
     const [showAdvancedSttSegment, setShowAdvancedSttSegment] = useState(false);
@@ -95,6 +83,44 @@ const EnvPage = () => {
     const [savedCallHistoryRedactionMode, setSavedCallHistoryRedactionMode] = useState('strict');
 
     const [error, setError] = useState<string | null>(null);
+
+    useLayoutEffect(() => {
+        currentAuth.current = authScope;
+        setLoading(true);
+        setSavedEnv({});
+        setChanges({});
+        setSecretChanges({});
+        setPerInstanceRows([]);
+        setApplyPlan([]);
+        setPendingRestart(false);
+        setStatusKnown(false);
+        setOperationBusy(false);
+        setSaving(false);
+        setRestartingEngine(false);
+        setAriTesting(false);
+        setSmtpTesting(false);
+        setAriTestResult(null);
+        setSmtpTestResult(null);
+        return () => {
+            operation.current = null;
+            for (const key of ['env', 'env-status', 'credentials', 'capabilities']) cancelRead(key);
+        };
+    }, [authScope, cancelRead]);
+
+    const startOperation = () => {
+        if (!isMounted() || authLoading || !token || loading || operation.current) return null;
+        const owner = {};
+        operation.current = owner;
+        setOperationBusy(true);
+        return {
+            isCurrent: () => isMounted() && currentAuth.current === authScope && operation.current === owner,
+            finish: () => {
+                if (operation.current !== owner) return;
+                operation.current = null;
+                if (isMounted()) setOperationBusy(false);
+            },
+        };
+    };
 
     // Tab state with URL hash support
     const getInitialTab = (): EnvTab => {
@@ -126,26 +152,30 @@ const EnvPage = () => {
         if (activeTab !== 'system' || loading) return;
         const section = new URLSearchParams(window.location.search).get('section');
         if (section !== 'call-history') return;
-        window.requestAnimationFrame(() => {
+        const frame = window.requestAnimationFrame(() => {
             document.getElementById('call-history-privacy')?.scrollIntoView({ block: 'start' });
         });
+        return () => window.cancelAnimationFrame(frame);
     }, [activeTab, loading]);
 
     // Load local AI server capabilities when on local-ai tab
     useEffect(() => {
-        if (activeTab !== 'local-ai') return;
+        if (activeTab !== 'local-ai' || authLoading || !token) return;
+        const request = beginRead('capabilities');
+        if (!request) return;
         const loadCaps = async () => {
             try {
                 const res = await axios.get('/api/local-ai/capabilities', {
-                    headers: token ? { Authorization: `Bearer ${token}` } : undefined
+                    headers: { Authorization: `Bearer ${token}` }, signal: request.signal, timeout: 15000
                 });
-                setLocalCaps(res.data || null);
+                if (request.isCurrent()) setLocalCaps(res.data || null);
             } catch {
                 // Best-effort; capabilities unavailable if local_ai_server is not running.
-            }
+            } finally { request.finish(); }
         };
-        loadCaps();
-    }, [activeTab, token]);
+        void loadCaps();
+        return () => cancelRead('capabilities');
+    }, [activeTab, authLoading, token, beginRead, cancelRead]);
 
     const kokoroMode = (env['KOKORO_MODE'] || 'local').toLowerCase();
     const showHfKokoroMode = showAdvancedKokoro || kokoroMode === 'hf';
@@ -156,39 +186,27 @@ const EnvPage = () => {
         return ['1', 'true', 'yes', 'on'].includes(raw);
     })();
 
-    useEffect(() => {
-        if (!authLoading && token) {
-            fetchEnv();
-            fetchPerInstanceCredentials();
-        }
-    }, [authLoading, token]);
-
-    /**
-     * Manual refresh hook used by the toolbar "Refresh" button and the
-     * error-state Retry button. Re-fetches BOTH the env-var values and the
-     * per-instance provider credential status so the audit section reflects
-     * provider/credential edits without remounting the page.
-     */
-    const refreshAll = () => {
-        fetchEnv();
-        fetchPerInstanceCredentials();
-    };
-
     /**
      * Enumerate all full-agent provider instances and probe each for credential status.
      * Read-only audit — actual uploads happen on the Providers page.
      */
-    const fetchPerInstanceCredentials = async () => {
+    const fetchPerInstanceCredentials = useCallback(async () => {
+        const request = beginRead('credentials');
+        if (!request) return;
+        const options = { signal: request.signal, timeout: 15000, headers: { Authorization: `Bearer ${token}` } };
+        const current = () => request.isCurrent() && currentAuth.current === authScope;
         setPerInstanceLoading(true);
         try {
-            const yamlRes = await axios.get('/api/config/yaml');
+            const yamlRes = await axios.get('/api/config/yaml', options);
+            if (!current()) return;
             // The /yaml endpoint returns {content: "<yaml string>"} or the parsed object.
             let providers: Record<string, any> = {};
             const raw = yamlRes.data?.content || yamlRes.data;
             if (typeof raw === 'string') {
                 // Avoid pulling in js-yaml just for this — let the backend's /api/config
                 // endpoint give us a structured view if /yaml returned a string.
-                const cfgRes = await axios.get('/api/config');
+                const cfgRes = await axios.get('/api/config', options);
+                if (!current()) return;
                 providers = cfgRes.data?.providers || {};
             } else {
                 providers = raw?.providers || {};
@@ -207,7 +225,8 @@ const EnvPage = () => {
                 let credStatus: any = {};
                 let kind: string | null = null;
                 try {
-                    const res = await axios.get(`/api/config/providers/${encodeURIComponent(key)}/credentials`);
+                    const res = await axios.get(`/api/config/providers/${encodeURIComponent(key)}/credentials`, options);
+                    if (!current()) return [];
                     credStatus = res.data?.credentials || {};
                     kind = (res.data?.type || null) as string | null;
                 } catch {
@@ -262,51 +281,81 @@ const EnvPage = () => {
             });
 
             const all = (await Promise.all(tasks)).flat();
-            setPerInstanceRows(all);
+            if (current()) setPerInstanceRows(all);
         } catch {
             // Best-effort; leave the section empty.
-            setPerInstanceRows([]);
+            if (current()) setPerInstanceRows([]);
         } finally {
-            setPerInstanceLoading(false);
+            if (current()) setPerInstanceLoading(false);
+            request.finish();
         }
-    };
+    }, [beginRead, token, authScope]);
 
-    const fetchEnv = async () => {
+    // Only drift status describes the cumulative plan; a save response contains
+    // just that write's affected services, and cannot replace this snapshot.
+    const refreshApplyStatus = useCallback(async (ownsView: () => boolean) => {
+        const request = beginRead('env-status');
+        if (!request) return null;
+        const current = () => request.isCurrent() && currentAuth.current === authScope && ownsView();
+        try {
+            const res = await axios.get('/api/config/env/status', {
+                headers: { Authorization: `Bearer ${token}` }, signal: request.signal, timeout: 15000,
+            });
+            if (!current()) return null;
+            if (!Array.isArray(res.data?.apply_plan)) throw new Error('Apply status unavailable');
+            const plan = res.data.apply_plan as ApplyStep[];
+            setApplyPlan(plan);
+            setPendingRestart(Boolean(res.data.pending_restart) || plan.length > 0);
+            setStatusKnown(true);
+            return plan;
+        } catch {
+            if (!current()) return null;
+            setStatusKnown(false);
+            return null;
+        } finally { request.finish(); }
+    }, [beginRead, authScope, token]);
+
+    const fetchEnv = useCallback(async () => {
+        if (operation.current || !token || authLoading) return;
+        const request = beginRead('env');
+        if (!request) return;
+        const current = () => request.isCurrent() && currentAuth.current === authScope;
         setLoading(true);
         setError(null);
+        setStatusKnown(false);
         try {
             const res = await axios.get('/api/config/env', {
-                headers: { Authorization: `Bearer ${token}` }
+                headers: { Authorization: `Bearer ${token}` }, signal: request.signal, timeout: 15000,
             });
-            const loadedEnv = res.data || {};
-            setEnv(loadedEnv);
+            if (!current()) return;
+            const loadedEnv: Record<string, EnvValue> = res.data || {};
+            setSavedEnv(Object.fromEntries(Object.entries(loadedEnv).map(([name, value]) =>
+                [name, managedSecretKeys.has(name) ? { set: hasEnvValue(value) } : value]
+            )));
+            setChanges({});
+            setSecretChanges({});
             setSavedCallHistoryRedactionMode(
-                (loadedEnv['CALL_HISTORY_TOOL_REDACTION_MODE'] || 'strict').trim().toLowerCase()
+                (envString(loadedEnv.CALL_HISTORY_TOOL_REDACTION_MODE) || 'strict').trim().toLowerCase()
             );
-            if ((loadedEnv['KOKORO_MODE'] || '').toLowerCase() === 'hf') {
-                setShowAdvancedKokoro(true);
-            }
-            // After loading `.env`, check whether any running containers are out-of-sync.
-            try {
-                const statusRes = await axios.get('/api/config/env/status', {
-                    headers: { Authorization: `Bearer ${token}` }
-                });
-                const plan = (statusRes.data?.apply_plan || []) as Array<{ service: string; method: string; endpoint: string }>;
-                setApplyPlan(plan);
-                setPendingRestart(Boolean(statusRes.data?.pending_restart));
-            } catch {
-                // Best-effort: status endpoint may be unavailable on older builds.
-            }
+            setShowAdvancedKokoro(envString(loadedEnv.KOKORO_MODE).toLowerCase() === 'hf');
+            await refreshApplyStatus(current);
         } catch (err: any) {
-            console.error('Failed to load env', err);
+            if (!current()) return;
+            console.error('Failed to load env');
             setError(err.response?.data?.detail || 'Failed to load environment variables');
-            if (err.response && err.response.status === 401) {
-                // AuthContext handles logout
-            }
         } finally {
-            setLoading(false);
+            if (current()) setLoading(false);
+            request.finish();
         }
-    };
+    }, [beginRead, token, authLoading, authScope, refreshApplyStatus]);
+
+    const refreshAll = useCallback(() => {
+        if (operation.current || authLoading || !token || !isMounted()) return;
+        void fetchEnv();
+        void fetchPerInstanceCredentials();
+    }, [authLoading, token, isMounted, fetchEnv, fetchPerInstanceCredentials]);
+
+    useEffect(() => { refreshAll(); }, [refreshAll]);
 
     const handleSave = async () => {
         // Validate ARI Port
@@ -316,50 +365,53 @@ const EnvPage = () => {
             return;
         }
 
-        const requestedRedactionMode = (env['CALL_HISTORY_TOOL_REDACTION_MODE'] || 'strict').trim().toLowerCase();
-        if (requestedRedactionMode === 'off' && savedCallHistoryRedactionMode !== 'off') {
-            const confirmed = await confirm({
-                title: 'Disable Call History redaction?',
-                description: 'Future in-call tool diagnostics may store credentials, caller information, free text, and routing data verbatim. These values can also appear in Call History exports and backups.',
-                confirmText: 'Disable redaction',
-                variant: 'destructive',
-            });
-            if (!confirmed) return;
-        }
-
-        setSaving(true);
+        const action = startOperation();
+        if (!action) return;
         try {
-            const envToSave = { ...env };
-            envToSave['AAVA_OUTBOUND_PBX_TYPE'] = normalizeOutboundPbxType(
-                envToSave['AAVA_OUTBOUND_PBX_TYPE']
-            );
+            const requestedRedactionMode = (env['CALL_HISTORY_TOOL_REDACTION_MODE'] || 'strict').trim().toLowerCase();
+            if (requestedRedactionMode === 'off' && savedCallHistoryRedactionMode !== 'off') {
+                const confirmed = await confirm({
+                    title: 'Disable Call History redaction?',
+                    description: 'Future in-call tool diagnostics may store credentials, caller information, free text, and routing data verbatim. These values can also appear in Call History exports and backups.',
+                    confirmText: 'Disable redaction',
+                    variant: 'destructive',
+                });
+                if (!confirmed || !action.isCurrent()) return;
+            }
+
+            if (!action.isCurrent()) return;
+            setSaving(true);
+            const envToSave = { ...changes, ...secretChanges };
+            if (!isSecretMarker(savedEnv.AAVA_OUTBOUND_PBX_TYPE)) {
+                envToSave.AAVA_OUTBOUND_PBX_TYPE = normalizeOutboundPbxType(env.AAVA_OUTBOUND_PBX_TYPE);
+            }
             // If file logging is enabled, ensure LOG_FILE_PATH is persisted (UI shows a recommended default).
-            const logToFile = (envToSave['LOG_TO_FILE'] || '').toLowerCase();
+            const logToFile = (env['LOG_TO_FILE'] || '').toLowerCase();
             const logEnabled = logToFile === '1' || logToFile === 'true' || logToFile === 'on' || logToFile === 'yes';
-            if (logEnabled && !(envToSave['LOG_FILE_PATH'] || '').trim()) {
-                envToSave['LOG_FILE_PATH'] = '/mnt/asterisk_media/ai-engine.log';
+            if (logEnabled && ('LOG_TO_FILE' in changes || 'LOG_FILE_PATH' in changes) && !isSecretMarker(savedEnv.LOG_FILE_PATH)) {
+                envToSave['LOG_FILE_PATH'] = env['LOG_FILE_PATH']?.trim() || '/mnt/asterisk_media/ai-engine.log';
             }
 
             const response = await axios.post('/api/config/env', envToSave, {
                 headers: { Authorization: `Bearer ${token}` }
             });
+            if (!action.isCurrent()) return;
             const keys = (response.data?.changed_keys || []) as string[];
+            setSavedEnv(previous => ({
+                ...previous, ...envToSave,
+                ...Object.fromEntries(Object.entries(secretChanges).map(([key, text]) => [key, { set: Boolean(text) }])),
+            }));
+            setChanges({});
+            setSecretChanges({});
             setChangedKeys(keys);
             setSavedCallHistoryRedactionMode(requestedRedactionMode);
 
-            // Prefer drift-based status (source of truth for whether containers need recreate),
-            // but fall back to the immediate apply_plan from the save response.
-            let plan = (response.data?.apply_plan || []) as Array<{ service: string; method: string; endpoint: string }>;
-            try {
-                const statusRes = await axios.get('/api/config/env/status', {
-                    headers: { Authorization: `Bearer ${token}` }
-                });
-                plan = (statusRes.data?.apply_plan || plan) as Array<{ service: string; method: string; endpoint: string }>;
-                setPendingRestart(Boolean(statusRes.data?.pending_restart));
-            } catch {
-                setPendingRestart(plan.length > 0);
+            const plan = await refreshApplyStatus(action.isCurrent);
+            if (!action.isCurrent()) return;
+            if (!plan) {
+                toast.warning('Environment saved; apply status is unknown. Refresh before applying changes.');
+                return;
             }
-            setApplyPlan(plan);
 
             const services = Array.from(new Set(plan.map((p) => p.service))).sort();
             if (plan.length > 0) {
@@ -368,26 +420,34 @@ const EnvPage = () => {
                 toast.success('Environment saved (no restart needed)');
             }
         } catch (err: any) {
-            console.error('Failed to save env', err);
+            if (!action.isCurrent()) return;
+            // A lost response does not prove the write was rejected.
+            setStatusKnown(false);
+            console.error('Failed to save env');
             if (err.response && err.response.status === 401) {
                 toast.error('Session expired. Please login again.');
             } else {
                 toast.error('Failed to save environment variables');
             }
         } finally {
-            setSaving(false);
+            if (action.isCurrent()) setSaving(false);
+            action.finish();
         }
     };
 
     const updateEnv = (key: string, value: string) => {
-        setEnv(prev => ({ ...prev, [key]: value }));
-    };
-
-    const toggleSecret = (key: string) => {
-        setShowSecrets(prev => ({ ...prev, [key]: !prev[key] }));
+        if (operation.current) return;
+        if (isSecretMarker(savedEnv[key])) {
+            toast.info('This setting is used as a credential. Replace it under System → Other Variables.');
+            return;
+        }
+        setChanges(prev => ({ ...prev, [key]: value }));
     };
 
     const handleApplyChanges = async (force: boolean = false) => {
+        if (!statusKnown) return;
+        const action = startOperation();
+        if (!action) return;
         setRestartingEngine(true);
         try {
             if (!applyPlan || applyPlan.length === 0) {
@@ -411,44 +471,47 @@ const EnvPage = () => {
                     confirmText: 'Continue',
                     variant: 'destructive'
                 });
-                if (!confirmed) return;
+                if (!confirmed || !action.isCurrent()) return;
             }
 
             for (const service of ordered) {
+                if (!action.isCurrent()) return;
                 const step = planByService.get(service);
                 if (!step) continue;
 
-                if (service === 'ai_engine') {
-                    // AAVA-161: Use recreate=true for env changes to ensure .env is re-read
-                    const response = await axios.post(`${step.endpoint}?force=${force}&recreate=true`, {}, {
-                        headers: { Authorization: `Bearer ${token}` }
-                    });
-
-                    if (response.data.status === 'warning') {
-                        toast.warning(response.data.message, { description: 'Use force restart if needed.' });
-                        return;
-                    }
-
-                    if (response.data.status === 'degraded') {
-                        toast.warning('AI Engine restarted but may not be fully healthy', { description: response.data.output || 'Please verify manually' });
-                        return;
-                    }
-                } else if (service === 'local_ai_server') {
-                    // AAVA-161: Use recreate=true for env changes to ensure .env is re-read
-                    await axios.post(`${step.endpoint}?recreate=true`, {}, {
-                        headers: { Authorization: `Bearer ${token}` }
-                    });
-                } else {
-                    await axios.post(step.endpoint, {}, {
-                        headers: { Authorization: `Bearer ${token}` }
-                    });
+                const endpoint = service === 'ai_engine'
+                    ? `${step.endpoint}?force=${force}&recreate=true`
+                    : service === 'local_ai_server' ? `${step.endpoint}?recreate=true` : step.endpoint;
+                const response = await axios.post(endpoint, {}, {
+                    headers: { Authorization: `Bearer ${token}` },
+                });
+                if (!action.isCurrent()) return;
+                if (response.data.status === 'warning') {
+                    setStatusKnown(false);
+                    toast.warning(response.data.message || `${service} restart was skipped.`);
+                    return;
+                }
+                if (response.data.status === 'degraded') {
+                    setStatusKnown(false);
+                    toast.warning(`${service} may not be fully healthy`, { description: response.data.output || 'Check service health, then Refresh before retrying.' });
+                    return;
                 }
             }
 
-            setPendingRestart(false);
-            setApplyPlan([]);
-            toast.success('Changes applied');
+            if (!action.isCurrent()) return;
+            if (touchesAdminUI) {
+                setStatusKnown(false);
+                toast.info('Admin UI restart requested. Refresh after it returns to verify pending changes.');
+                return;
+            }
+            const remaining = await refreshApplyStatus(action.isCurrent);
+            if (!action.isCurrent()) return;
+            if (remaining === null) toast.warning('Apply request finished; apply status is unknown. Refresh before retrying.');
+            else if (remaining.length) toast.warning('Apply finished; saved changes are still pending.');
+            else toast.success('Changes applied');
         } catch (error: any) {
+            if (!action.isCurrent()) return;
+            setStatusKnown(false);
             const detail = error.response?.data?.detail;
             if (detail && typeof detail === 'object') {
                 const recovered = detail.recovery_status === 'recovered' || (
@@ -466,11 +529,14 @@ const EnvPage = () => {
                 toast.error('Failed to apply changes', { description: detail || error.message });
             }
         } finally {
-            setRestartingEngine(false);
+            if (action.isCurrent()) setRestartingEngine(false);
+            action.finish();
         }
     };
 
     const testAriConnection = async () => {
+        const action = startOperation();
+        if (!action) return;
         setAriTesting(true);
         setAriTestResult(null);
         
@@ -479,21 +545,23 @@ const EnvPage = () => {
                 host: env['ASTERISK_HOST'] || '127.0.0.1',
                 port: parseInt(env['ASTERISK_ARI_PORT'] || '8088'),
                 username: env['ASTERISK_ARI_USERNAME'] || '',
-                password: env['ASTERISK_ARI_PASSWORD'] || '',
-                scheme: env['ASTERISK_ARI_WEBSOCKET_SCHEME'] === 'wss' ? 'https' : 'http',
+                ...(secretChanges.ASTERISK_ARI_PASSWORD !== undefined && { password: secretChanges.ASTERISK_ARI_PASSWORD }),
+                scheme: env.ASTERISK_ARI_SCHEME || (env.ASTERISK_ARI_WEBSOCKET_SCHEME === 'wss' ? 'https' : 'http'),
                 ssl_verify: env['ASTERISK_ARI_SSL_VERIFY'] !== 'false'
             }, {
                 headers: { Authorization: `Bearer ${token}` }
             });
             
-            setAriTestResult(response.data);
+            if (action.isCurrent()) setAriTestResult(response.data);
         } catch (err: any) {
+            if (!action.isCurrent()) return;
             setAriTestResult({
                 success: false,
                 error: err.response?.data?.detail || 'Failed to test connection'
             });
         } finally {
-            setAriTesting(false);
+            if (action.isCurrent()) setAriTesting(false);
+            action.finish();
         }
     };
 
@@ -503,6 +571,8 @@ const EnvPage = () => {
             toast.error('Enter a recipient email for the SMTP test.');
             return;
         }
+        const action = startOperation();
+        if (!action) return;
         setSmtpTesting(true);
         setSmtpTestResult(null);
         try {
@@ -512,34 +582,45 @@ const EnvPage = () => {
                 smtp_host: (env['SMTP_HOST'] || '').trim() || undefined,
                 smtp_port: (env['SMTP_PORT'] || '').trim() || undefined,
                 smtp_username: (env['SMTP_USERNAME'] || '').trim() || undefined,
-                smtp_password: (env['SMTP_PASSWORD'] || '').toString() || undefined,
+                ...(secretChanges.SMTP_PASSWORD !== undefined && { smtp_password: secretChanges.SMTP_PASSWORD }),
                 smtp_tls_mode: (env['SMTP_TLS_MODE'] || '').trim() || undefined,
                 smtp_tls_verify: isTrue(env['SMTP_TLS_VERIFY'] || 'true'),
                 smtp_timeout_seconds: (env['SMTP_TIMEOUT_SECONDS'] || '').trim() || undefined,
             }, {
                 headers: { Authorization: `Bearer ${token}` }
             });
-            setSmtpTestResult({ success: true, message: res.data?.message || 'Test email accepted by SMTP server.' });
+            if (action.isCurrent()) setSmtpTestResult({ success: true, message: res.data?.message || 'Test email accepted by SMTP server.' });
         } catch (err: any) {
+            if (!action.isCurrent()) return;
             setSmtpTestResult({
                 success: false,
                 error: err.response?.data?.detail || err.message || 'SMTP test failed'
             });
         } finally {
-            setSmtpTesting(false);
+            if (action.isCurrent()) setSmtpTesting(false);
+            action.finish();
         }
     };
 
-    // Helper to render SecretInput with current state
-    const renderSecretInput = (label: string, envKey: string, placeholder?: string) => (
-        <SecretInput
-            label={label}
-            placeholder={placeholder}
-            value={env[envKey] || ''}
-            onChange={(value) => updateEnv(envKey, value)}
-            showSecret={showSecrets[envKey] || false}
-            onToggleSecret={() => toggleSecret(envKey)}
-        />
+    const runSetupWizard = async () => {
+        const action = startOperation();
+        if (!action) return;
+        try {
+            const confirmed = await confirm({
+                title: 'Run Setup Wizard?',
+                description: 'Warning: Running the Setup Wizard will overwrite your current configuration.',
+                confirmText: 'Continue', variant: 'destructive',
+            });
+            if (confirmed && action.isCurrent()) window.location.href = '/wizard';
+        } finally { action.finish(); }
+    };
+
+    const renderSecretInput = (label: string, name: string, placeholder?: string, tooltip?: string) => (
+        <SecretInput key={name} name={name} label={label} tooltip={tooltip} placeholder={placeholder}
+            value={secretChanges[name] ?? { set: hasEnvValue(savedEnv[name]) }}
+            onChange={value => {
+                if (!operation.current) setSecretChanges(previous => ({ ...previous, [name]: value }));
+            }} />
     );
 
     if (loading) return <div className="p-8 text-center text-muted-foreground">Loading environment variables...</div>;
@@ -561,7 +642,7 @@ const EnvPage = () => {
     // Define known keys to exclude from "Other Variables"
     const knownKeys = [
         // AI Engine - Asterisk
-        'ASTERISK_HOST', 'ASTERISK_ARI_USERNAME', 'ASTERISK_ARI_PASSWORD',
+        'ASTERISK_HOST', 'ASTERISK_ARI_USERNAME',
         'ASTERISK_ARI_PORT', 'ASTERISK_ARI_SCHEME', 'ASTERISK_ARI_WEBSOCKET_SCHEME', 'ASTERISK_ARI_SSL_VERIFY',
         'ASTERISK_APP_NAME', 'AST_MEDIA_DIR',
         // AI Engine - Diagnostics
@@ -573,18 +654,17 @@ const EnvPage = () => {
         // AI Engine - Local AI Connection
         'LOCAL_WS_URL', 'LOCAL_WS_CONNECT_TIMEOUT', 'LOCAL_WS_RESPONSE_TIMEOUT', 'LOCAL_WS_CHUNK_MS',
         // AI Engine - Health Endpoint
-        'HEALTH_BIND_HOST', 'HEALTH_BIND_PORT', 'HEALTH_API_TOKEN',
+        'HEALTH_BIND_HOST', 'HEALTH_BIND_PORT',
         // AI Engine - NAT/Hybrid Network
         'AUDIOSOCKET_ADVERTISE_HOST', 'EXTERNAL_MEDIA_ADVERTISE_HOST',
         // AI Engine - API Keys
-        'OPENAI_API_KEY', 'GROQ_API_KEY', 'DEEPGRAM_API_KEY', 'GOOGLE_API_KEY', 'TELNYX_API_KEY', 'RESEND_API_KEY',
-        'ELEVENLABS_API_KEY', 'ELEVENLABS_AGENT_ID', 'XAI_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS',
+        'ELEVENLABS_AGENT_ID',
         'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION',
         // Email (SMTP)
-        'SMTP_HOST', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_PASSWORD', 'SMTP_TLS_MODE', 'SMTP_TLS_VERIFY',
+        'SMTP_HOST', 'SMTP_PORT', 'SMTP_USERNAME', 'SMTP_TLS_MODE', 'SMTP_TLS_VERIFY',
         'SMTP_TIMEOUT_SECONDS',
         // Local AI Server - Bind
-        'LOCAL_WS_HOST', 'LOCAL_WS_PORT', 'LOCAL_WS_AUTH_TOKEN',
+        'LOCAL_WS_HOST', 'LOCAL_WS_PORT',
         // Local AI Server - Logging
         'LOCAL_LOG_LEVEL', 'LOCAL_DEBUG',
         // Local AI Server - Runtime
@@ -593,13 +673,13 @@ const EnvPage = () => {
         'LOCAL_STT_BACKEND', 'LOCAL_STT_MODEL_PATH', 'LOCAL_STT_IDLE_MS', 'LOCAL_STT_IDLE_TIMEOUT_MS',
         'LOCAL_STT_SEGMENT_ENERGY_THRESHOLD', 'LOCAL_STT_SEGMENT_PREROLL_MS', 'LOCAL_STT_SEGMENT_MIN_MS',
         'LOCAL_STT_SEGMENT_SILENCE_MS', 'LOCAL_STT_SEGMENT_MAX_MS',
-        'KROKO_URL', 'KROKO_API_KEY', 'KROKO_LANGUAGE', 'KROKO_EMBEDDED', 'KROKO_MODEL_PATH', 'KROKO_PORT',
+        'KROKO_URL', 'KROKO_LANGUAGE', 'KROKO_EMBEDDED', 'KROKO_MODEL_PATH', 'KROKO_PORT',
         'SHERPA_MODEL_PATH',
         'FASTER_WHISPER_MODEL', 'FASTER_WHISPER_DEVICE', 'FASTER_WHISPER_COMPUTE_TYPE', 'FASTER_WHISPER_LANGUAGE',
         'WHISPER_CPP_MODEL_PATH', 'WHISPER_CPP_LANGUAGE', 'LOCAL_WHISPER_CPP_MODEL_PATH',
         // Local AI Server - TTS backends
         'LOCAL_TTS_BACKEND', 'LOCAL_TTS_MODEL_PATH',
-        'KOKORO_VOICE', 'KOKORO_LANG', 'KOKORO_MODEL_PATH', 'KOKORO_MODE', 'KOKORO_API_BASE_URL', 'KOKORO_API_KEY', 'KOKORO_API_MODEL',
+        'KOKORO_VOICE', 'KOKORO_LANG', 'KOKORO_MODEL_PATH', 'KOKORO_MODE', 'KOKORO_API_BASE_URL', 'KOKORO_API_MODEL',
         'MELOTTS_VOICE', 'MELOTTS_DEVICE', 'MELOTTS_SPEED',
         // Local AI Server - LLM
         'LOCAL_LLM_MODEL_PATH', 'LOCAL_LLM_THREADS',
@@ -607,7 +687,7 @@ const EnvPage = () => {
         'LOCAL_LLM_GPU_LAYERS', 'LOCAL_LLM_GPU_LAYERS_AUTO_DEFAULT', 'LOCAL_LLM_TOP_P', 'LOCAL_LLM_REPEAT_PENALTY',
         'LOCAL_LLM_USE_MLOCK', 'LOCAL_LLM_SYSTEM_PROMPT', 'LOCAL_LLM_STOP_TOKENS', 'LOCAL_TOOL_GATEWAY_ENABLED',
         // System - General
-        'TZ', 'JWT_SECRET', 'UVICORN_HOST', 'UVICORN_PORT',
+        'TZ', 'UVICORN_HOST', 'UVICORN_PORT',
         'HEALTH_CHECK_LOCAL_AI_URL', 'HEALTH_CHECK_AI_ENGINE_URL',
         // System - Container Permissions
         'ASTERISK_UID', 'ASTERISK_GID', 'DOCKER_GID',
@@ -616,7 +696,7 @@ const EnvPage = () => {
         // System - Outbound Campaign
         'AAVA_OUTBOUND_EXTENSION_IDENTITY', 'AAVA_OUTBOUND_AMD_CONTEXT', 'AAVA_MEDIA_DIR', 'AAVA_VM_UPLOAD_MAX_BYTES',
         'AAVA_OUTBOUND_PBX_TYPE', 'AAVA_OUTBOUND_DIAL_CONTEXT', 'AAVA_OUTBOUND_DIAL_PREFIX', 'AAVA_OUTBOUND_CHANNEL_TECH',
-        'VICIDIAL_API_USER', 'VICIDIAL_API_PASS',
+        'VICIDIAL_API_USER',
         // System - Docker Build Settings (build-time ARGs, require rebuild)
         'INCLUDE_VOSK', 'INCLUDE_SHERPA', 'INCLUDE_FASTER_WHISPER',
         'INCLUDE_PIPER', 'INCLUDE_KOKORO', 'INCLUDE_MELOTTS', 'INCLUDE_LLAMA', 'INCLUDE_KROKO_EMBEDDED',
@@ -627,16 +707,16 @@ const EnvPage = () => {
         // Local AI Server - Sherpa offline/VAD
         'SHERPA_MODEL_TYPE', 'SHERPA_VAD_MODEL_PATH', 'SHERPA_VAD_THRESHOLD',
         'SHERPA_VAD_MIN_SILENCE_MS', 'SHERPA_VAD_MIN_SPEECH_MS', 'SHERPA_OFFLINE_PREROLL_MS',
-        'SHERPA_OFFLINE_DEBUG_SEGMENTS',
+        'SHERPA_OFFLINE_DEBUG_SEGMENTS', 'SHERPA_SENSE_VOICE_LANGUAGE', 'SHERPA_SENSE_VOICE_USE_ITN',
         // Local AI Server - Tone STT
         'TONE_MODEL_PATH', 'TONE_DECODER_TYPE', 'TONE_KENLM_PATH', 'INCLUDE_TONE',
         // Local AI Server - Silero TTS
         'INCLUDE_SILERO', 'SILERO_SPEAKER', 'SILERO_LANGUAGE', 'SILERO_MODEL_ID',
         'SILERO_SAMPLE_RATE', 'SILERO_MODEL_PATH'
     ];
-
-    const otherSettings = Object.keys(env).filter(k => !knownKeys.includes(k));
-
+    const otherSettings = Object.keys(savedEnv).filter(key =>
+        !managedSecretKeys.has(key) && (!knownKeys.includes(key) || isSecretMarker(savedEnv[key]))
+    );
     // Helper to check boolean values (handles 'true', '1', 'on', etc.)
     const isTrue = (val: string | undefined) => {
         if (!val) return false;
@@ -654,7 +734,7 @@ const EnvPage = () => {
         : 'This is a path inside the ai_engine container. To find the host file location, confirm the ai_engine mounts in Admin → Docker Services.';
 
     return (
-        <div className="space-y-6">
+        <fieldset disabled={operationBusy} className="min-w-0 space-y-6" aria-busy={operationBusy}>
             {/* Global Restart Banner */}
             <div className={`${pendingRestart ? 'bg-orange-500/15 border-orange-500/30' : 'bg-yellow-500/10 border-yellow-500/20'} border text-yellow-800 dark:text-yellow-500 p-4 rounded-md flex items-center justify-between`}>
                 <div className="flex items-center">
@@ -665,7 +745,7 @@ const EnvPage = () => {
                 </div>
                 <button
                     onClick={() => handleApplyChanges(false)}
-                    disabled={restartingEngine || applyPlan.length === 0}
+                    disabled={operationBusy || !statusKnown || applyPlan.length === 0}
                     className={`flex items-center text-xs px-3 py-1.5 rounded transition-colors ${
                         pendingRestart 
                             ? 'bg-orange-500 text-white hover:bg-orange-600 font-medium' 
@@ -681,6 +761,8 @@ const EnvPage = () => {
                 </button>
             </div>
 
+            {!statusKnown && <p role="status" className="text-sm text-muted-foreground">Apply status is unknown. Refresh to check which saved changes still need applying.</p>}
+
             {/* Header */}
             <div className="flex justify-between items-center">
                 <div>
@@ -691,17 +773,7 @@ const EnvPage = () => {
                 </div>
                 <div className="flex gap-2">
                     <button
-                        onClick={async () => {
-                            const confirmed = await confirm({
-                                title: 'Run Setup Wizard?',
-                                description: 'Warning: Running the Setup Wizard will overwrite your current configuration.',
-                                confirmText: 'Continue',
-                                variant: 'destructive'
-                            });
-                            if (confirmed) {
-                                window.location.href = '/wizard';
-                            }
-                        }}
+                        onClick={runSetupWizard}
                         className="inline-flex items-center justify-center whitespace-nowrap rounded-md text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-50 border border-input bg-background shadow-sm hover:bg-accent hover:text-accent-foreground h-9 px-4 py-2"
                     >
                         <RefreshCw className="w-4 h-4 mr-2" />
@@ -895,13 +967,7 @@ const EnvPage = () => {
                         />
                         {renderSecretInput('xAI API Key', 'XAI_API_KEY', 'xai-...')}
                         {renderSecretInput('Resend API Key', 'RESEND_API_KEY', 're_...')}
-                        <FormInput
-                            label="Google Service Account"
-                            value={env['GOOGLE_APPLICATION_CREDENTIALS'] || ''}
-                            onChange={(e) => updateEnv('GOOGLE_APPLICATION_CREDENTIALS', e.target.value)}
-                            placeholder="/path/to/service-account-key.json"
-                            tooltip="Path to Google Cloud service account JSON key file. Required for Vertex AI mode."
-                        />
+                        {renderSecretInput('Google Service Account', 'GOOGLE_APPLICATION_CREDENTIALS', '/path/to/service-account-key.json', 'Path to Google Cloud service account JSON key file. Required for Vertex AI mode.')}
                         <FormInput
                             label="GCP Project ID (Vertex AI)"
                             value={env['GOOGLE_CLOUD_PROJECT'] || ''}
@@ -1344,13 +1410,7 @@ const EnvPage = () => {
                                     onChange={(e) => updateEnv('LOCAL_WS_PORT', e.target.value)}
                                     tooltip="Port local_ai_server listens on."
                                 />
-                                <FormInput
-                                    label="Auth Token (optional)"
-                                    type="password"
-                                    value={env['LOCAL_WS_AUTH_TOKEN'] || ''}
-                                    onChange={(e) => updateEnv('LOCAL_WS_AUTH_TOKEN', e.target.value)}
-                                    tooltip="If set, local_ai_server requires an auth handshake."
-                                />
+                                {renderSecretInput('Auth Token (optional)', 'LOCAL_WS_AUTH_TOKEN', undefined, 'If set, local_ai_server requires an auth handshake.')}
                             </div>
                         </ConfigCard>
                     </ConfigSection>
@@ -1562,7 +1622,7 @@ const EnvPage = () => {
                                         { value: 'online', label: 'Online (Streaming)' },
                                         { value: 'offline', label: 'Offline (VAD-Gated)' },
                                     ]}
-                                    tooltip="Offline mode requires a non-streaming Sherpa transducer model. Streaming models must stay on online mode."
+                                    tooltip="Offline mode requires a non-streaming Sherpa transducer or a SenseVoice model. Streaming models must stay on online mode."
                                 />
                                 <FormInput
                                     label="Sherpa Model Path"
@@ -1571,7 +1631,7 @@ const EnvPage = () => {
                                         : '/app/models/stt/sherpa-onnx-streaming-zipformer-en-2023-06-26')}
                                     onChange={(e) => updateEnv('SHERPA_MODEL_PATH', e.target.value)}
                                     tooltip={(env['SHERPA_MODEL_TYPE'] || 'online') === 'offline'
-                                        ? 'Path to a non-streaming Sherpa transducer model directory such as sherpa-onnx-zipformer-en-2023-06-26.'
+                                        ? 'Path to a non-streaming Sherpa transducer or SenseVoice model directory, such as sherpa-onnx-zipformer-en-2023-06-26.'
                                         : 'Path to a streaming Sherpa model directory.'}
                                 />
                                 {(env['SHERPA_MODEL_TYPE'] || 'online') === 'offline' && (
@@ -1605,6 +1665,30 @@ const EnvPage = () => {
                                             value={env['SHERPA_OFFLINE_PREROLL_MS'] || '350'}
                                             onChange={(e) => updateEnv('SHERPA_OFFLINE_PREROLL_MS', e.target.value)}
                                             tooltip="Audio padding retained before VAD start so Sherpa offline does not clip the beginning of utterances."
+                                        />
+                                        <FormSelect
+                                            label="SenseVoice Language"
+                                            value={displayedSenseVoiceLanguage}
+                                            onChange={(e) => updateEnv('SHERPA_SENSE_VOICE_LANGUAGE', e.target.value)}
+                                            options={[
+                                                { value: 'auto', label: 'Auto-detect' },
+                                                { value: 'zh', label: 'Mandarin (zh)' },
+                                                { value: 'en', label: 'English (en)' },
+                                                { value: 'ja', label: 'Japanese (ja)' },
+                                                { value: 'ko', label: 'Korean (ko)' },
+                                                { value: 'yue', label: 'Cantonese (yue)' },
+                                            ]}
+                                            tooltip="Only used when SHERPA_MODEL_PATH is a SenseVoice model (model.onnx + tokens.txt). Transducer models ignore it."
+                                        />
+                                        <FormSelect
+                                            label="SenseVoice Punctuation (ITN)"
+                                            value={['0', 'false', 'no', 'n', 'off'].includes((env['SHERPA_SENSE_VOICE_USE_ITN'] || 'true').trim().toLowerCase()) ? 'false' : 'true'}
+                                            onChange={(e) => updateEnv('SHERPA_SENSE_VOICE_USE_ITN', e.target.value)}
+                                            options={[
+                                                { value: 'true', label: 'On' },
+                                                { value: 'false', label: 'Off' },
+                                            ]}
+                                            tooltip="Inverse text normalization for SenseVoice: punctuation and digits. Transducer models ignore it."
                                         />
                                     </>
                                 )}
@@ -1764,27 +1848,22 @@ const EnvPage = () => {
 	                                <FormSelect
 	                                    label="Voice"
 	                                    value={env['KOKORO_VOICE'] || 'af_heart'}
-	                                    onChange={(e) => updateEnv('KOKORO_VOICE', e.target.value)}
-	                                    options={[
-                                        { value: 'af_heart', label: 'Heart (Female, American)' },
-                                        { value: 'af_bella', label: 'Bella (Female, American)' },
-                                        { value: 'af_nicole', label: 'Nicole (Female, American)' },
-                                        { value: 'af_sarah', label: 'Sarah (Female, American)' },
-                                        { value: 'af_sky', label: 'Sky (Female, American)' },
-                                        { value: 'am_adam', label: 'Adam (Male, American)' },
-                                        { value: 'am_michael', label: 'Michael (Male, American)' },
-                                        { value: 'bf_emma', label: 'Emma (Female, British)' },
-                                        { value: 'bf_isabella', label: 'Isabella (Female, British)' },
-                                        { value: 'bm_george', label: 'George (Male, British)' },
-                                        { value: 'bm_lewis', label: 'Lewis (Male, British)' },
-                                    ]}
-                                    tooltip="Voice identity used by Kokoro synthesis."
+	                                    onChange={(e) => {
+                                            updateEnv('KOKORO_VOICE', e.target.value);
+                                            const language = kokoroLanguageForVoice(e.target.value);
+                                            if (language) updateEnv('KOKORO_LANG', language);
+                                        }}
+	                                    options={kokoroVoiceOptions(env['KOKORO_VOICE'] || 'af_heart')}
+                                    tooltip="Selecting a stock voice also chooses its phonemizer language. Download the voice files from Models first. Save and recreate Local AI to apply."
                                 />
-                                <FormInput
+                                <FormSelect
                                     label="Kokoro Language"
-                                    value={env['KOKORO_LANG'] || 'a'}
+                                    value={env['KOKORO_LANG'] || kokoroLanguageForVoice(env['KOKORO_VOICE'] || 'af_heart') || 'a'}
                                     onChange={(e) => updateEnv('KOKORO_LANG', e.target.value)}
-                                    tooltip="Kokoro language code. Default 'a' is American English."
+                                    options={env['KOKORO_LANG'] && !KOKORO_LANGUAGE_OPTIONS.some(option => option.value === env['KOKORO_LANG'])
+                                        ? [{ value: env['KOKORO_LANG'], label: `${env['KOKORO_LANG']} (current)` }, ...KOKORO_LANGUAGE_OPTIONS]
+                                        : KOKORO_LANGUAGE_OPTIONS}
+                                    tooltip="Phonemizer language. Stock voice selection sets this automatically. Save and recreate Local AI to apply."
                                 />
 	                                {kokoroMode === 'api' ? (
 	                                    <>
@@ -2385,7 +2464,7 @@ const EnvPage = () => {
                         <ConfigSection title="Other Variables" description="Additional environment variables found in .env file.">
                             <ConfigCard>
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                                    {otherSettings.map(key => (
+                                    {otherSettings.map(key => isSecretMarker(savedEnv[key]) ? renderSecretInput(key, key) : (
                                         <FormInput
                                             key={key}
                                             label={key}
@@ -2399,7 +2478,7 @@ const EnvPage = () => {
                     )}
                 </>
             )}
-        </div>
+        </fieldset>
     );
 };
 

@@ -1,3 +1,4 @@
+import AgentCompletionSettings from './AgentCompletionSettings';
 import React, { useState } from 'react';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { FormLabel } from '../ui/FormComponents';
@@ -15,8 +16,10 @@ interface Props {
     state: AgentToolState;
     onChange: (next: AgentToolState) => void;
     transferDestinations: TransferDestination[];
+    completionGlobalDefault?: string;
     googleCalendars: AgentResourceOption[];
     microsoftAccounts: AgentResourceOption[];
+    calendlyAppointments?: AgentResourceOption[];
     voicemailMailboxes: AgentResourceOption[];
 }
 
@@ -30,6 +33,7 @@ const SOURCE_BADGE: Record<string, string> = {
     builtin: 'bg-indigo-100 text-indigo-700',
     http: 'bg-green-100 text-green-700',
     mcp: 'bg-amber-100 text-amber-700',
+    a2a: 'bg-violet-100 text-violet-700',
 };
 
 const AgentToolPicker: React.FC<Props> = ({
@@ -38,8 +42,10 @@ const AgentToolPicker: React.FC<Props> = ({
     state,
     onChange,
     transferDestinations,
+    completionGlobalDefault = "hangup",
     googleCalendars,
     microsoftAccounts,
+    calendlyAppointments = [],
     voicemailMailboxes,
 }) => {
     const [open, setOpen] = useState<Record<string, boolean>>(
@@ -65,6 +71,13 @@ const AgentToolPicker: React.FC<Props> = ({
     return (
         <div className="space-y-3">
             <FormLabel tooltip="Choose which tools this agent can use in each call phase. Global tools are on for every agent unless you turn them off here.">Tools</FormLabel>
+            {state.storedJson?.tool_configs_json && (
+                <p className="text-sm text-muted-foreground">This Agent has stored tool policies that the form cannot display. Saving preserves those policies.</p>
+            )}
+            {!state.storedJson?.tool_configs_json && <>
+                <AgentCompletionSettings state={state} destinations={transferDestinations} globalDefault={completionGlobalDefault} onChange={onChange} />
+                {!transferEditorToolName && <TransferAccessEditor destinations={transferDestinations} state={state} onChange={onChange} />}
+            </>}
             {PHASES.map(({ key, label, hint }) => {
                 const tools = catalog
                     .filter((t) => phaseOf(t) === key)
@@ -108,7 +121,7 @@ const AgentToolPicker: React.FC<Props> = ({
                                             {tool.description ? <HelpTooltip content={tool.description} /> : null}
                                             {tool.source ? (
                                                 <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-semibold ${SOURCE_BADGE[tool.source] || 'bg-muted text-muted-foreground'}`}>
-                                                    {tool.source}
+                                                    {tool.source === 'a2a' ? 'A2A' : tool.source}
                                                 </span>
                                             ) : null}
                                             {tool.is_global ? (
@@ -120,14 +133,14 @@ const AgentToolPicker: React.FC<Props> = ({
                                                 <span className="text-[11px] text-muted-foreground ml-auto">on by default</span>
                                             ) : null}
                                         </label>
-                                        {tool.name === transferEditorToolName && checked && (
+                                        {!state.storedJson?.tool_configs_json && tool.name === transferEditorToolName && checked && (
                                             <TransferAccessEditor
                                                 destinations={transferDestinations}
                                                 state={state}
                                                 onChange={onChange}
                                             />
                                         )}
-                                        {tool.name === 'google_calendar' && checked && (
+                                        {!state.storedJson?.tool_configs_json && tool.name === 'google_calendar' && checked && (
                                             <ResourceAccessEditor
                                                 title="Google Calendar access"
                                                 description="Choose which globally configured calendars this Agent can read or update."
@@ -144,7 +157,16 @@ const AgentToolPicker: React.FC<Props> = ({
                                                 onSelectedKeysChange={keys => onChange({ ...state, googleCalendarKeys: keys })}
                                             />
                                         )}
-                                        {tool.name === 'microsoft_calendar' && checked && (
+                                        {!state.storedJson?.tool_configs_json && tool.name === 'calendly_calendar' && checked && (
+                                            <ResourceAccessEditor title="Calendly appointment access"
+                                                description="Select appointments this agent may book. Later changes use the Calendly confirmation or staff."
+                                                resourceName="appointment" options={calendlyAppointments}
+                                                policy={state.calendlyPolicy} selectedKeys={state.calendlyKeys}
+                                                onPolicyChange={policy => onChange({ ...state, calendlyPolicy: policy, calendlyKeys: policy === 'selected' ? state.calendlyKeys : [] })}
+                                                onSelectedKeysChange={keys => onChange({ ...state, calendlyKeys: keys })}
+                                            />
+                                        )}
+                                        {!state.storedJson?.tool_configs_json && tool.name === 'microsoft_calendar' && checked && (
                                             <ResourceAccessEditor
                                                 title="Microsoft Calendar access"
                                                 description="Choose this Agent’s Microsoft calendar access. Invitation policy, templates and hours are configured in Tools. Caller-confirmed emails are supplied per booking. Only bookings created in the current call can be cancelled or rescheduled; later-call requests require staff."
@@ -161,7 +183,7 @@ const AgentToolPicker: React.FC<Props> = ({
                                                 onSelectedKeysChange={keys => onChange({ ...state, microsoftAccountKeys: keys })}
                                             />
                                         )}
-                                        {tool.name === 'leave_voicemail' && checked && (
+                                        {!state.storedJson?.tool_configs_json && tool.name === 'leave_voicemail' && checked && (
                                             <ResourceAccessEditor
                                                 title="Voicemail mailbox access"
                                                 description="Assign the one mailbox this Agent uses when sending a caller to voicemail."

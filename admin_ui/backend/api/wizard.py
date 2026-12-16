@@ -1,7 +1,9 @@
+import asyncio
 import docker
 import logging
 import copy
 from fastapi import APIRouter, HTTPException
+from services.private_inputs import PrivateInputRoute
 from pydantic import BaseModel
 import httpx
 import os
@@ -10,6 +12,8 @@ import yaml
 import subprocess
 import stat
 from typing import Dict, Any, Optional, List, Tuple
+from typing import Literal
+import ipaddress
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 import hashlib
@@ -25,6 +29,8 @@ import zipfile
 logger = logging.getLogger(__name__)
 from settings import ENV_PATH, CONFIG_PATH, LOCAL_CONFIG_PATH, ensure_env_file, PROJECT_ROOT
 from services.fs import upsert_env_vars, atomic_write_text
+from services.saved_ari import ARI_PASSWORD_ENV, saved_ari_password
+from dotenv import dotenv_values
 from api.models_catalog import (
     get_full_catalog, get_models_by_language, get_available_languages,
     LANGUAGE_NAMES, REGION_NAMES, VOSK_STT_MODELS, SHERPA_STT_MODELS,
@@ -43,7 +49,7 @@ from services.google_live_validation import (
     select_google_live_model as _select_google_live_model,
 )
 
-router = APIRouter()
+router = APIRouter(route_class=PrivateInputRoute)
 
 DISK_WARNING_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB
 DISK_BLOCK_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB (hard stop for downloads)
@@ -55,7 +61,7 @@ async def _discover_google_live_model(api_key: str) -> Optional[str]:
         async with httpx.AsyncClient() as client:
             response = await client.get(
                 GOOGLE_MODELS_URL,
-                params={"key": api_key},
+                headers={"x-goog-api-key": api_key},
                 timeout=10.0,
             )
             if response.status_code != 200:
@@ -605,8 +611,9 @@ def setup_host_symlink() -> dict:
         else:
             results["messages"].append("Could not detect host project path from mounts")
             
-    except Exception as e:
-        results["errors"].append(f"Symlink setup error: {e}")
+    except Exception:
+        logger.exception("Host symlink setup failed")
+        results["errors"].append("Host symlink setup failed. Check Admin UI container logs.")
     
     return results
 
@@ -640,8 +647,9 @@ def setup_media_paths() -> dict:
         os.chmod(os.path.dirname(host_media_dir), 0o775)
         os.chmod(host_media_dir, 0o775)
         results["messages"].append(f"Created media directory: {host_media_dir}")
-    except Exception as e:
-        results["errors"].append(f"Failed to create media directory: {e}")
+    except Exception:
+        logger.exception("Media directory creation failed")
+        results["errors"].append("Failed to create media directory. Check permissions and Admin UI container logs.")
         results["success"] = False
     
     # 2. Try to create symlink on host via docker exec on host system
@@ -698,9 +706,10 @@ def setup_media_paths() -> dict:
             results["messages"].append("Pulled alpine image")
         except:
             results["errors"].append("Could not pull alpine image for symlink setup")
-    except Exception as e:
-        # Symlink creation failed, provide manual instructions
-        results["messages"].append(f"Auto symlink setup skipped: {e}")
+    except Exception:
+        logger.exception("Media symlink setup failed")
+        # Symlink creation failed, provide manual instructions without raw errors.
+        results["messages"].append("Auto symlink setup skipped. Check Admin UI container logs.")
         results["messages"].append(
             "Manual setup required: Run on host:\n"
             f"  sudo ln -sfn {PROJECT_ROOT}/asterisk_media/ai-generated /var/lib/asterisk/sounds/ai-generated"
@@ -720,25 +729,68 @@ async def init_env():
     return {"created": created, "env_path": ENV_PATH}
 
 
+_WIZARD_CREDENTIALS = {
+    "asterisk_password": ARI_PASSWORD_ENV,
+    "openai_key": "OPENAI_API_KEY",
+    "groq_key": "GROQ_API_KEY",
+    "deepgram_key": "DEEPGRAM_API_KEY",
+    "google_key": "GOOGLE_API_KEY",
+    "elevenlabs_key": "ELEVENLABS_API_KEY",
+    "xai_key": "XAI_API_KEY",
+    "cartesia_key": "CARTESIA_API_KEY",
+    "kroko_api_key": "KROKO_API_KEY",
+    "kokoro_api_key": "KOKORO_API_KEY",
+}
+
+
+def _wizard_ari_port(bindings, raw):
+    """Resolve the port with dotenv ordering, keeping private sources out of the response."""
+    from dotenv.variables import Variable, parse_variables
+    from api.config import _credential_env_references
+    from services.secret_keys import is_secret_env_value
+
+    if "${" in (raw or ""):
+        private_names = _credential_env_references()
+        values = dict(os.environ)
+        for name, literal in bindings:
+            if literal is None:
+                values[name] = None
+                continue
+            parts = []
+            for atom in parse_variables(literal):
+                if isinstance(atom, Variable) and is_secret_env_value(atom.name, values.get(atom.name), private_names):
+                    parts.append("<private>")
+                else:
+                    parts.append(atom.resolve(values))
+            values[name] = "".join(parts)
+        raw = values.get("ASTERISK_ARI_PORT")
+    try:
+        port = int(raw)
+        if 1 <= port <= 65535:
+            return port
+    except (TypeError, ValueError):
+        pass
+    raise HTTPException(422, "ASTERISK_ARI_PORT must resolve to a port from 1 through 65535.")
+
+
 @router.get("/load-config")
 async def load_existing_config():
     """Load existing configuration from .env file.
     
     Used to pre-populate wizard fields if config already exists.
     """
-    from dotenv import dotenv_values
-    import re
-    
+    from dotenv.main import DotEnv
+
     config = {}
-    
-    # Load from .env if it exists
+    env_values = {}
     if os.path.exists(ENV_PATH):
-        env_values = dotenv_values(ENV_PATH)
+        bindings = list(DotEnv(ENV_PATH, interpolate=False).parse())
+        env_values = dict(bindings)
+        port = _wizard_ari_port(bindings, env_values.get("ASTERISK_ARI_PORT", "8088"))
         config = {
             "asterisk_host": env_values.get("ASTERISK_HOST", "127.0.0.1"),
             "asterisk_username": env_values.get("ASTERISK_ARI_USERNAME", ""),
-            "asterisk_password": env_values.get("ASTERISK_ARI_PASSWORD", ""),
-            "asterisk_port": int(env_values.get("ASTERISK_ARI_PORT", "8088")),
+            "asterisk_port": port,
             "asterisk_scheme": env_values.get("ASTERISK_ARI_SCHEME", "http"),
             # App name is YAML-owned (asterisk.app_name). Keep env fallbacks for legacy setups only.
             "asterisk_app": (
@@ -746,65 +798,49 @@ async def load_existing_config():
                 or env_values.get("ASTERISK_ARI_APP")
                 or "asterisk-ai-voice-agent"
             ),
-            "openai_key": env_values.get("OPENAI_API_KEY", ""),
-            "groq_key": env_values.get("GROQ_API_KEY", ""),
-            "deepgram_key": env_values.get("DEEPGRAM_API_KEY", ""),
-            "google_key": env_values.get("GOOGLE_API_KEY", ""),
-            "elevenlabs_key": env_values.get("ELEVENLABS_API_KEY", ""),
             "elevenlabs_agent_id": env_values.get("ELEVENLABS_AGENT_ID", ""),
-            "xai_key": env_values.get("XAI_API_KEY", ""),
             "local_stt_backend": env_values.get("LOCAL_STT_BACKEND", "vosk"),
             "local_tts_backend": env_values.get("LOCAL_TTS_BACKEND", "piper"),
             "kroko_embedded": _parse_optional_bool(env_values.get("KROKO_EMBEDDED")) is True,
-            "kroko_api_key": env_values.get("KROKO_API_KEY", ""),
             "kokoro_mode": (env_values.get("KOKORO_MODE", "local") or "local").strip().lower(),
             "kokoro_voice": env_values.get("KOKORO_VOICE", "af_heart"),
             "kokoro_api_base_url": env_values.get("KOKORO_API_BASE_URL", ""),
-            "kokoro_api_key": env_values.get("KOKORO_API_KEY", ""),
             "local_llm_model": "",
         }
     
-    # Load AI config from YAML if it exists
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, 'r') as f:
-                yaml_config = yaml.safe_load(f)
-
-            # Canonical: app name lives in YAML (asterisk.app_name)
-            asterisk_yaml = (yaml_config.get("asterisk") or {}) if isinstance(yaml_config.get("asterisk"), dict) else {}
-            if asterisk_yaml.get("app_name"):
-                config["asterisk_app"] = asterisk_yaml.get("app_name")
-            
-            # Get default context settings
-            default_ctx = yaml_config.get("contexts", {}).get("default", {})
-            prompt = (default_ctx.get("prompt") or "").strip()
-            greeting = (default_ctx.get("greeting") or "").strip()
-
-            # Wizard stores prompt as: "You are <ai_name>, a <ai_role>. ..."
-            # Best-effort parse to prepopulate ai_name/ai_role without inventing new YAML keys.
-            ai_name = "Asterisk Agent"
-            ai_role = "Helpful Assistant"
-            if prompt:
-                match = re.match(r"^You are\s+(?P<name>[^,]+),\s*a\s+(?P<role>[^.]+)\.", prompt, flags=re.IGNORECASE)
-                if match:
-                    ai_name = (match.group("name") or "").strip() or ai_name
-                    ai_role = (match.group("role") or "").strip() or ai_role
-
-            config["ai_name"] = ai_name
-            config["ai_role"] = ai_role
-            if greeting:
-                config["greeting"] = greeting
-            
-            active_pipeline = (yaml_config.get("active_pipeline") or "").strip()
-            if active_pipeline == "local_hybrid" or active_pipeline.startswith("local_hybrid_"):
-                config["provider"] = "local_hybrid"
-            elif default_ctx.get("provider"):
-                config["provider"] = default_ctx.get("provider")
-            elif yaml_config.get("default_provider"):
-                config["provider"] = yaml_config.get("default_provider")
-        except:
-            pass
-    
+    from services.onboarding import effective_config, handoff, status
+    try:
+        yaml_config = await asyncio.to_thread(effective_config)
+        config["asterisk_app"] = (yaml_config.get("asterisk") or {}).get("app_name") or config.get("asterisk_app", "asterisk-ai-voice-agent")
+        config["ai_name"] = env_values.get("AI_NAME") or "Asterisk Agent"
+        config["ai_role"] = env_values.get("AI_ROLE") or "Helpful Assistant"
+        config["greeting"] = env_values.get("GREETING") or "Hello, how can I help you today?"
+        target = str(yaml_config.get("active_pipeline") or yaml_config.get("default_provider") or "openai_realtime")
+        if target == "local_hybrid" or target.startswith("local_hybrid_"):
+            config["provider"] = "local_hybrid"
+            config["hybrid_llm_provider"] = "groq" if target.endswith("_groq") else "ollama" if target.endswith("_ollama") else "openai"
+        else:
+            config["provider"] = target
+        transport = yaml_config.get("audio_transport", "audiosocket")
+        config["audio_transport"] = transport
+        config["deployment_topology"] = "same_host" if config.get("asterisk_host", "127.0.0.1") in {"localhost", "127.0.0.1", "::1"} else "remote"
+        media = yaml_config.get("audiosocket" if transport == "audiosocket" else "external_media") or {}
+        advertise_key = "AUDIOSOCKET_ADVERTISE_HOST" if transport == "audiosocket" else "EXTERNAL_MEDIA_ADVERTISE_HOST"
+        config["media_advertise_host"] = env_values.get(advertise_key) or media.get("advertise_host") or ""
+        allowed = (yaml_config.get("external_media") or {}).get("allowed_remote_hosts") or []
+        config["asterisk_server_ip"] = allowed[0] if len(allowed) == 1 and allowed[0] not in {"127.0.0.1", "::1"} else ""
+        config["asterisk_ssl_verify"] = _parse_optional_bool(env_values.get("ASTERISK_ARI_SSL_VERIFY")) is not False
+        from services.onboarding import active_agents
+        rows = await asyncio.to_thread(active_agents)
+        selected = next((row for row in rows if row.get("is_default")), None)
+        if selected and selected.get("greeting"):
+            config["greeting"] = selected["greeting"]
+        config["onboarding"] = await asyncio.to_thread(status)
+        config["handoff"] = await asyncio.to_thread(handoff, yaml_config)
+    except Exception:
+        logger.exception("Could not load effective setup configuration")
+        raise HTTPException(503, "Could not load saved settings. Check config/data permissions and retry before saving.")
+    config.update({field: {"set": bool(env_values.get(name))} for field, name in _WIZARD_CREDENTIALS.items()})
     return config
 
 
@@ -837,6 +873,65 @@ async def get_engine_status():
             "exists": False,
             "error": str(e)
         }
+
+
+async def _probe_engine_readiness() -> dict:
+    from api.system import _configured_ai_engine_health_port
+    port = await asyncio.to_thread(_configured_ai_engine_health_port)
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            response = await client.get(f"http://127.0.0.1:{port}/ready")
+            data = response.json()
+        return {
+            "reachable": True,
+            "ready": response.status_code == 200 and data.get("ready") is True,
+            **{key: data.get(key) is True for key in ("ari_connected", "transport_ok", "provider_ok", "pipeline_ok")},
+        }
+    except Exception:
+        return {"reachable": False, "ready": False, "ari_connected": False, "transport_ok": False, "provider_ok": False, "pipeline_ok": False}
+
+
+@router.get("/readiness")
+async def setup_readiness():
+    from services.onboarding import effective_config, handoff
+    try:
+        config = await asyncio.to_thread(effective_config)
+        result = await asyncio.to_thread(handoff, config or {})
+    except ValueError:
+        raise HTTPException(400, "Invalid setup configuration. Check the Stasis application name and default Agent identifier in configuration and Agents.") from None
+    result["checks"] = await _probe_engine_readiness()
+    result["checks"]["agent_resolved"] = bool(result["agent_slug"])
+    result["ready_for_test"] = result["checks"]["ready"] and result["checks"]["agent_resolved"]
+    return result
+
+
+class TestCallConfirmation(BaseModel):
+    greeting_heard: bool
+    two_way_audio: bool
+    clean_hangup: bool
+    history_checked: bool
+
+
+@router.post("/complete")
+async def complete_setup(confirmation: TestCallConfirmation):
+    """Record explicit operator acceptance; a health probe cannot hear a call."""
+    from api.config import _CONFIG_UPDATE_LOCK
+    from services.onboarding import read_state, write_state
+    if not all(confirmation.model_dump().values()):
+        raise HTTPException(400, "Confirm the greeting, two-way audio, hangup and Call History before completing setup")
+    before = await asyncio.to_thread(read_state)
+    if before.get("stage") not in {"configuration_saved", "verified"}:
+        raise HTTPException(409, "Save setup successfully before recording a verified call")
+    result = await setup_readiness()
+    if not result["ready_for_test"]:
+        raise HTTPException(409, "Readiness checks are incomplete. Resolve them and retry.")
+    def complete():
+        with _CONFIG_UPDATE_LOCK:
+            if read_state() != before:
+                raise HTTPException(409, "Setup changed during verification. Refresh and check again.")
+            write_state("verified")
+    await asyncio.to_thread(complete)
+    return {"status": "success", "stage": "verified"}
 
 
 @router.post("/setup-media-paths")
@@ -908,133 +1003,87 @@ async def start_engine(action: str = "start"):
         add_step("check_container", "running", "Checking container status...")
         client = docker.from_env()
         container_exists = False
-        container_running = False
         try:
             container = client.containers.get("ai_engine")
             container_exists = True
-            container_running = container.status == "running"
             add_step("check_container", "complete", f"Container exists, status: {container.status}")
         except docker.errors.NotFound:
             add_step("check_container", "complete", "Container does not exist")
         
-        # Step 3: Determine action
-        if action == "rebuild":
-            add_step("rebuild", "running", "Rebuilding AI Engine image...")
-            result = subprocess.run(
-                [docker_bin, "compose", "-p", "asterisk-ai-voice-agent", "build", "--no-cache", "ai_engine"],
-                cwd=PROJECT_ROOT,
-                capture_output=True, text=True, timeout=300
-            )
-            if result.returncode != 0:
-                add_step("rebuild", "error", result.stderr[:500] if result.stderr else "Build failed")
-                return {
-                    "success": False,
-                    "action": "error",
-                    "message": f"Failed to rebuild: {result.stderr[:200] if result.stderr else 'Unknown error'}",
-                    "steps": steps,
-                    "media_setup": media_setup
-                }
-            add_step("rebuild", "complete", "Image rebuilt successfully")
-        
-        # Step 4: Build image if container doesn't exist (docker compose handles image naming)
-        if not container_exists:
+        # Step 3: Build before recreation; the runner mounts the checkout at its
+        # host path so Compose's relative bind mounts resolve on the Docker host.
+        from api.system import (
+            _compose_service_command,
+            _project_host_root_from_admin_ui_container,
+            _run_updater_ephemeral,
+        )
+        host_root = _project_host_root_from_admin_ui_container()
+        needs_build = action == "rebuild" or not container_exists
+        if needs_build:
             add_step("build", "running", "Building AI Engine image (this may take 1-2 minutes)...")
-            build_result = subprocess.run(
-                [docker_bin, "compose", "-p", "asterisk-ai-voice-agent", "build", "ai_engine"],
-                cwd=PROJECT_ROOT,
-                capture_output=True, text=True, timeout=300  # 5 min timeout for build
+            code, output = await asyncio.to_thread(
+                _run_updater_ephemeral,
+                host_root,
+                env={"PROJECT_ROOT": host_root},
+                command=_compose_service_command(
+                    "ai_engine", build=True, build_only=True, no_cache=action == "rebuild",
+                ),
+                timeout_sec=300,
             )
-            if build_result.returncode != 0:
-                error_msg = build_result.stderr or build_result.stdout or "Build failed"
-                add_step("build", "error", error_msg[:500])
+            if code != 0:
+                add_step("build", "error", output[:500] or "Build failed")
                 return {
-                    "success": False,
-                    "action": "error",
-                    "message": f"Failed to build AI Engine image: {error_msg[:200]}",
-                    "steps": steps,
-                    "stdout": build_result.stdout,
-                    "stderr": build_result.stderr,
-                    "media_setup": media_setup
+                    "success": False, "action": "error",
+                    "message": f"Failed to build AI Engine: {output[:200]}",
+                    "steps": steps, "stdout": output, "stderr": "",
+                    "media_setup": media_setup,
                 }
             add_step("build", "complete", "Image built successfully")
-        
-        # Step 5: Start/restart container using docker compose
-        #
-        # NOTE: `docker compose restart` does NOT re-read env_file (.env). For wizard flows we want
-        # env updates (keys/transport/etc.) to apply reliably, so use `up --force-recreate --no-build`.
-        if action == "restart" and container_running:
-            add_step("restart", "running", "Restarting AI Engine...")
-            result = subprocess.run(
-                [docker_bin, "compose", "-p", "asterisk-ai-voice-agent", "up", "-d", "--force-recreate", "--no-build", "ai_engine"],
-                cwd=PROJECT_ROOT,
-                capture_output=True, text=True, timeout=60
-            )
-        else:
-            add_step("start", "running", "Starting AI Engine container...")
-            # Use up -d with --force-recreate if container exists
-            cmd = [docker_bin, "compose", "-p", "asterisk-ai-voice-agent", "up", "-d"]
-            if container_exists:
-                cmd.append("--force-recreate")
-            cmd.append("ai_engine")
-            
-            result = subprocess.run(
-                cmd,
-                cwd=PROJECT_ROOT,
-                capture_output=True, text=True, timeout=60  # Container start should be quick after build
-            )
-        
-        if result.returncode != 0:
-            error_msg = result.stderr or result.stdout or "Unknown error"
-            add_step("start" if action != "restart" else "restart", "error", error_msg[:500])
+
+        step = "restart" if action == "restart" else "start"
+        add_step(step, "running", "Starting AI Engine container...")
+        code, output = await asyncio.to_thread(
+            _run_updater_ephemeral,
+            host_root,
+            env={"PROJECT_ROOT": host_root},
+            command=_compose_service_command(
+                "ai_engine", build=False, recreate=container_exists,
+            ),
+            timeout_sec=60,
+        )
+        if code != 0:
+            add_step(step, "error", output[:500] or "Unknown error")
             return {
-                "success": False,
-                "action": "error",
-                "message": f"Failed to start AI Engine: {error_msg[:200]}",
-                "steps": steps,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "media_setup": media_setup
+                "success": False, "action": "error",
+                "message": f"Failed to start AI Engine: {output[:200]}",
+                "steps": steps, "stdout": output, "stderr": "",
+                "media_setup": media_setup,
             }
-        
-        add_step("start" if action != "restart" else "restart", "complete", "Container started")
-        
+        add_step(step, "complete", "Container started")
+
         # Step 5: Wait for health check
         add_step("health_check", "running", "Waiting for AI Engine to be ready...")
         import httpx
-        import asyncio
         
-        health_url = "http://127.0.0.1:15000/health"
-        max_attempts = 30
-        for attempt in range(max_attempts):
-            try:
-                async with httpx.AsyncClient(timeout=2.0) as http_client:
-                    resp = await http_client.get(health_url)
-                    if resp.status_code == 200:
-                        health_data = resp.json()
-                        add_step("health_check", "complete", f"AI Engine healthy - {len(health_data.get('providers', {}))} providers loaded")
-                        return {
-                            "success": True,
-                            "action": action,
-                            "message": "AI Engine started successfully",
-                            "steps": steps,
-                            "health": health_data,
-                            "media_setup": media_setup
-                        }
-            except Exception:
-                pass
+        for attempt in range(30):
+            health_data = await _probe_engine_readiness()
+            if health_data["ready"]:
+                add_step("health_check", "complete", "Engine readiness checks passed; place a test call next")
+                return {
+                    "success": True, "started": True, "ready": True, "action": action,
+                    "message": "AI Engine started and readiness checks passed",
+                    "steps": steps, "health": health_data, "media_setup": media_setup,
+                }
             await asyncio.sleep(1)
-        
-        add_step("health_check", "warning", "Health check timed out but container is running")
+        add_step("health_check", "warning", "Engine start requested, but readiness checks have not passed. Check status and retry readiness.")
         return {
-            "success": True,
-            "action": action,
-            "message": "AI Engine started (health check pending)",
-            "steps": steps,
-            "media_setup": media_setup
+            "success": False, "started": True, "ready": False, "action": action,
+            "message": "Engine start requested; readiness timed out. Check ARI, media and provider status below.",
+            "steps": steps, "media_setup": media_setup,
         }
-        
-    except subprocess.TimeoutExpired as e:
-        add_step("timeout", "error", f"Operation timed out after {e.timeout}s")
+
+    except subprocess.TimeoutExpired:
+        add_step("timeout", "error", "Operation timed out. Check container logs.")
         return {
             "success": False,
             "action": "timeout",
@@ -1042,12 +1091,14 @@ async def start_engine(action: str = "start"):
             "steps": steps,
             "media_setup": media_setup
         }
-    except Exception as e:
-        add_step("error", "error", str(e))
+    except Exception:
+        logger.exception("Engine startup failed")
+        message = "Engine startup failed. Check Admin UI container logs and retry."
+        add_step("error", "error", message)
         return {
             "success": False,
             "action": "error",
-            "message": str(e),
+            "message": message,
             "steps": steps,
             "media_setup": media_setup
         }
@@ -2209,7 +2260,7 @@ async def start_local_ai_server():
     so the selected backend library is actually baked into the image.
     """
     from api.system import (
-        _compose_files_flags_for_service,
+        _compose_service_command,
         _project_host_root_from_admin_ui_container,
         _run_updater_ephemeral,
     )
@@ -2218,16 +2269,6 @@ async def start_local_ai_server():
     print("DEBUG: Setting up media paths for local AI server...")
     media_setup = setup_media_paths()
     print(f"DEBUG: Media setup result: {media_setup}")
-
-    def _compose_up_cmd(svc: str, *, build: bool) -> str:
-        flag = "--build" if build else "--no-build"
-        compose_files = _compose_files_flags_for_service(svc)
-        compose_prefix = f"{compose_files} " if compose_files else ""
-        return (
-            "set -euo pipefail; "
-            "cd \"$PROJECT_ROOT\"; "
-            f"docker compose {compose_prefix}-p asterisk-ai-voice-agent up -d {flag} {svc}"
-        )
 
     def _needs_rebuild() -> bool:
         """Check if any INCLUDE_* flag in .env differs from the CPU defaults,
@@ -2262,10 +2303,11 @@ async def start_local_ai_server():
         if rebuild_required:
             # Backend was changed — must rebuild to include new libraries
             print("DEBUG: Non-default INCLUDE_* flags detected, forcing build+up...")
-            code, out = _run_updater_ephemeral(
+            code, out = await asyncio.to_thread(
+                _run_updater_ephemeral,
                 host_root,
                 env={"PROJECT_ROOT": host_root},
-                command=_compose_up_cmd("local_ai_server", build=True),
+                command=_compose_service_command("local_ai_server", build=True),
                 timeout_sec=1800,  # 30 min for GPU builds
             )
             if code == 0:
@@ -2283,10 +2325,11 @@ async def start_local_ai_server():
             }
 
         # Fast path: start without build if the image already exists.
-        code, out = _run_updater_ephemeral(
+        code, out = await asyncio.to_thread(
+            _run_updater_ephemeral,
             host_root,
             env={"PROJECT_ROOT": host_root},
-            command=_compose_up_cmd("local_ai_server", build=False),
+            command=_compose_service_command("local_ai_server", build=False),
             timeout_sec=120,
         )
         if code == 0:
@@ -2307,10 +2350,11 @@ async def start_local_ai_server():
         if any(m.lower() in err.lower() for m in needs_build_markers):
             # Slow path: build required
             print("DEBUG: Image needs build, starting build+up (this may take several minutes)...")
-            code2, out2 = _run_updater_ephemeral(
+            code2, out2 = await asyncio.to_thread(
+                _run_updater_ephemeral,
                 host_root,
                 env={"PROJECT_ROOT": host_root},
-                command=_compose_up_cmd("local_ai_server", build=True),
+                command=_compose_service_command("local_ai_server", build=True),
                 timeout_sec=1800,  # 30 min for GPU builds
             )
             if code2 == 0:
@@ -2495,7 +2539,7 @@ async def get_local_server_status():
         if running:
             try:
                 ws_url = os.getenv("HEALTH_CHECK_LOCAL_AI_URL", "ws://127.0.0.1:8765")
-                async with websockets.connect(ws_url, open_timeout=5) as ws:
+                async with websockets.connect(ws_url, open_timeout=5, proxy=None) as ws:
                     auth_token = (os.getenv("LOCAL_WS_AUTH_TOKEN", "") or "").strip()
                     if auth_token:
                         await ws.send(json.dumps({"type": "auth", "auth_token": auth_token}))
@@ -2588,7 +2632,7 @@ async def switch_local_model(request: ModelSwitchRequest):
     
     # Send switch command to local AI server via WebSocket
     try:
-        async with websockets.connect("ws://127.0.0.1:8765", ping_interval=None) as ws:
+        async with websockets.connect("ws://127.0.0.1:8765", ping_interval=None, proxy=None) as ws:
             auth_token = (os.getenv("LOCAL_WS_AUTH_TOKEN", "") or "").strip()
             if auth_token:
                 await ws.send(json.dumps({"type": "auth", "auth_token": auth_token}))
@@ -2623,13 +2667,13 @@ async def switch_local_model(request: ModelSwitchRequest):
 
 class ApiKeyValidation(BaseModel):
     provider: str
-    api_key: str
+    api_key: Optional[str] = None
     agent_id: Optional[str] = None  # Required for ElevenLabs Conversational AI
 
 class AsteriskConnection(BaseModel):
     host: str
     username: str
-    password: str
+    password: Optional[str] = None
     port: int = 8088
     scheme: str = "http"
     ssl_verify: bool = True  # Set to False for self-signed certs or IP/hostname mismatches
@@ -2642,12 +2686,19 @@ async def validate_api_key(validation: ApiKeyValidation):
         import httpx
         
         provider = validation.provider.lower()
-        api_key = validation.api_key.strip() if validation.api_key else ""
+        api_key = validation.api_key
+        if api_key is None:
+            field = "xai_key" if provider == "grok" else f"{provider}_key"
+            # Only the fixed provider endpoints below may consume saved credentials.
+            if provider not in {"openai", "groq", "deepgram", "google", "elevenlabs", "grok"}:
+                return {"valid": False, "error": "Unknown provider"}
+            api_key = dotenv_values(ENV_PATH).get(_WIZARD_CREDENTIALS[field])
+        api_key = (api_key or "").strip()
         
         if not api_key:
             return {"valid": False, "error": "API key is empty"}
         
-        logger.info(f"Validating {provider} API key (length: {len(api_key)})")
+
         
         async with httpx.AsyncClient() as client:
             if provider == "openai":
@@ -2692,7 +2743,7 @@ async def validate_api_key(validation: ApiKeyValidation):
             elif provider == "google":
                 response = await client.get(
                     GOOGLE_MODELS_URL,
-                    params={"key": api_key},
+                    headers={"x-goog-api-key": api_key},
                     timeout=10.0
                 )
                 if response.status_code == 200:
@@ -2702,23 +2753,9 @@ async def validate_api_key(validation: ApiKeyValidation):
                 elif response.status_code in [400, 401]:
                     return {"valid": False, "error": "Invalid API key"}
                 elif response.status_code == 403:
-                    detail = response.text if hasattr(response, "text") else ""
-                    try:
-                        payload = response.json()
-                    except ValueError:
-                        payload = None
-                    if isinstance(payload, dict):
-                        error_detail = payload.get("error", {})
-                        if isinstance(error_detail, dict):
-                            detail = error_detail.get("message", "") or detail
-                        elif isinstance(error_detail, str):
-                            detail = error_detail or detail
                     return {
                         "valid": False,
-                        "error": detail or (
-                            "Google API access denied. Verify API enablement, key restrictions, "
-                            "and project permissions."
-                        ),
+                        "error": "API key not authorized for this project",
                     }
                 elif response.status_code == 429:
                     return {
@@ -2755,9 +2792,7 @@ async def validate_api_key(validation: ApiKeyValidation):
                         agent_name = agent_data.get("name", "Unknown")
                         return {"valid": True, "message": f"ElevenLabs API key valid. Agent: {agent_name}"}
                     elif response.status_code == 401:
-                        error_detail = response.json().get("detail", {})
-                        error_msg = error_detail.get("message", "Invalid API key") if isinstance(error_detail, dict) else "Invalid API key"
-                        return {"valid": False, "error": error_msg}
+                        return {"valid": False, "error": "Invalid API key or missing permission to read the agent."}
                     elif response.status_code == 404:
                         return {"valid": False, "error": "Agent not found. Check your Agent ID."}
                     else:
@@ -2772,12 +2807,7 @@ async def validate_api_key(validation: ApiKeyValidation):
                     if response.status_code == 200:
                         return {"valid": True, "message": "ElevenLabs API key is valid"}
                     elif response.status_code == 401:
-                        error_detail = response.json().get("detail", {})
-                        error_msg = error_detail.get("message", "Invalid API key") if isinstance(error_detail, dict) else "Invalid API key"
-                        # Hint about agent_id if it's a permissions issue
-                        if "missing_permissions" in str(error_detail):
-                            error_msg = "API key valid but agent-scoped. Please provide Agent ID for validation."
-                        return {"valid": False, "error": error_msg}
+                        return {"valid": False, "error": "Invalid API key or missing permission. For an agent-scoped key, provide the Agent ID."}
                     else:
                         return {"valid": False, "error": f"API error: HTTP {response.status_code}"}
 
@@ -2794,30 +2824,7 @@ async def validate_api_key(validation: ApiKeyValidation):
                 if response.status_code == 401:
                     return {"valid": False, "error": "Invalid xAI API key"}
                 if response.status_code == 403:
-                    detail = ""
-                    try:
-                        body = response.json()
-                        # xAI sometimes returns {"error": {"message": "..."}} (Google-like shape)
-                        # and sometimes {"error": "string"}. Unwrap the nested message
-                        # so the UI doesn't show "Details: {'message': ...}" verbatim
-                        # (CodeRabbit on PR #396).
-                        error = body.get("error")
-                        if isinstance(error, dict):
-                            detail = error.get("message") or error.get("code") or ""
-                        elif isinstance(error, str):
-                            detail = error
-                        else:
-                            detail = body.get("message") or ""
-                    except ValueError:
-                        detail = response.text or ""
-                    return {
-                        "valid": False,
-                        "error": (
-                            "xAI rejected the key (403). Common cause: team has no credits or licenses yet — "
-                            "add credits at https://console.x.ai/."
-                            + (f" Details: {detail}" if detail else "")
-                        ),
-                    }
+                    return {"valid": False, "error": "xAI rejected the key (403). Check team credits and licenses."}
                 return {"valid": False, "error": f"API error: HTTP {response.status_code}"}
 
             else:
@@ -2825,12 +2832,18 @@ async def validate_api_key(validation: ApiKeyValidation):
                 
     except httpx.TimeoutException:
         return {"valid": False, "error": "Connection timeout"}
-    except Exception as e:
-        return {"valid": False, "error": str(e)}
+    except Exception:
+        return {"valid": False, "error": "Provider validation failed."}
 
 @router.post("/validate-connection")
 async def validate_asterisk_connection(conn: AsteriskConnection):
     """Test Asterisk ARI connection"""
+    password = conn.password
+    if password is None:
+        password = saved_ari_password(
+            dotenv_values(ENV_PATH), host=conn.host, port=conn.port, scheme=conn.scheme,
+            username=conn.username, ssl_verify=conn.ssl_verify,
+        )
     try:
         import httpx
         
@@ -2843,7 +2856,7 @@ async def validate_asterisk_connection(conn: AsteriskConnection):
         async with httpx.AsyncClient(verify=verify) as client:
             response = await client.get(
                 f"{base_url}/asterisk/info",
-                auth=(conn.username, conn.password),
+                auth=(conn.username, password),
                 timeout=5.0
             )
             
@@ -2894,38 +2907,28 @@ async def validate_asterisk_connection(conn: AsteriskConnection):
 
 @router.get("/status")
 async def get_setup_status():
-    """
-    Check if initial setup has been completed
-    Returns configured: true if .env exists with required keys
-    """
+    """Distinguish a prepared environment from saved or existing operator setup."""
+    from services.onboarding import status
     try:
-        if not os.path.exists(ENV_PATH):
-            return {"configured": False, "message": "Environment file not found"}
-        
-        # Read .env and check for minimal required config
-        with open(ENV_PATH, 'r') as f:
-            content = f.read()
-            has_asterisk_host = "ASTERISK_HOST=" in content
-            has_username = "ASTERISK_ARI_USERNAME=" in content
-            
-            if has_asterisk_host and has_username:
-                return {"configured": True, "message": "Setup complete"}
-            else:
-                return {"configured": False, "message": "Incomplete configuration"}
-                
-    except Exception as e:
-        return {"configured": False, "message": str(e)}
+        return await asyncio.to_thread(status)
+    except Exception:
+        logger.exception("Could not read onboarding state")
+        raise HTTPException(503, "Could not read setup state. Check configuration/data permissions and retry.")
+
 
 class SetupConfig(BaseModel):
     provider: str = "openai_realtime"
     asterisk_host: str
     asterisk_username: str
-    asterisk_password: str
+    asterisk_password: Optional[str] = None
     asterisk_port: int = 8088
     asterisk_scheme: str = "http"
     asterisk_app: str = "asterisk-ai-voice-agent"
     asterisk_server_ip: Optional[str] = None  # Required when asterisk_host is a hostname (for RTP security)
     asterisk_ssl_verify: bool = True  # Set to False to skip SSL certificate verification
+    deployment_topology: Optional[Literal["same_host", "remote"]] = None
+    audio_transport: Optional[Literal["audiosocket", "externalmedia", "websocket"]] = None
+    media_advertise_host: Optional[str] = None
     openai_key: Optional[str] = None
     groq_key: Optional[str] = None
     deepgram_key: Optional[str] = None
@@ -2981,29 +2984,70 @@ def _validate_setup_provider_credentials(config: SetupConfig) -> None:
         raise HTTPException(status_code=400, detail="xAI API Key is required for Grok Voice Agent provider")
 
 
+def _check_wizard_credentials(config: SetupConfig) -> dict:
+    saved = dotenv_values(ENV_PATH)
+    if config.asterisk_password is None:
+        saved_ari_password(saved, host=config.asterisk_host, port=config.asterisk_port,
+                           scheme=config.asterisk_scheme, username=config.asterisk_username,
+                           ssl_verify=config.asterisk_ssl_verify)
+    effective = {field: saved.get(name) for field, name in _WIZARD_CREDENTIALS.items()
+                 if getattr(config, field) is None}
+    _validate_setup_provider_credentials(config.model_copy(update=effective))
+    return saved
+
+
 @router.post("/save")
 async def save_setup_config(config: SetupConfig):
     """Persist wizard configuration into `.env` and baseline config files."""
-    _validate_setup_provider_credentials(config)
+    saved = _check_wizard_credentials(config)
+    from services.dialplan import identifier
+    try:
+        config.asterisk_app = identifier(config.asterisk_app, "Stasis application")
+        if config.deployment_topology == "remote" and config.audio_transport != "websocket":
+            address = ipaddress.IPv4Address(config.media_advertise_host or "")
+            if address.is_loopback or address.is_unspecified or address.is_multicast:
+                raise ValueError("Use an AVA IPv4 address reachable from the PBX")
+            if config.asterisk_host in {"localhost", "127.0.0.1", "::1"}:
+                raise ValueError("Enter the remote PBX address, not localhost")
+            if config.audio_transport == "externalmedia":
+                ipaddress.ip_address(config.asterisk_server_ip or config.asterisk_host)
+    except ValueError as exc:
+        raise HTTPException(400, f"Media/application configuration: {exc}")
+    selected_google_live_model = GOOGLE_LIVE_DEFAULT_MODEL
+    if config.provider == "google_live":
+        discovered_model = await _discover_google_live_model(config.google_key or saved["GOOGLE_API_KEY"])
+        if discovered_model:
+            selected_google_live_model = discovered_model
+            logger.info("Resolved Google Live model for setup: %s", selected_google_live_model)
+        else:
+            logger.warning(
+                "Could not resolve Google Live model during setup; falling back to default: %s",
+                selected_google_live_model,
+            )
 
+    from api.config import _CONFIG_UPDATE_LOCK
+
+    def save() -> dict:
+        with _CONFIG_UPDATE_LOCK:
+            _check_wizard_credentials(config)
+            return _save_setup_config_locked(config, selected_google_live_model)
+
+    return await asyncio.to_thread(save)
+
+
+def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: str) -> dict:
+    """Persist the wizard setup in a worker holding the shared config lock."""
     try:
         import shutil
         import datetime
         
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-
-        # Backup existing files
-        if os.path.exists(ENV_PATH):
-            shutil.copy2(ENV_PATH, f"{ENV_PATH}.bak.{timestamp}")
-            
-        if os.path.exists(CONFIG_PATH):
-            shutil.copy2(CONFIG_PATH, f"{CONFIG_PATH}.bak.{timestamp}")
-
+        from services.onboarding import write_state, effective_config
+        yaml_config = effective_config()
         # 1. Update .env
         env_updates = {
             "ASTERISK_HOST": config.asterisk_host,
             "ASTERISK_ARI_USERNAME": config.asterisk_username,
-            "ASTERISK_ARI_PASSWORD": config.asterisk_password,
             "ASTERISK_ARI_PORT": str(config.asterisk_port),
             "ASTERISK_ARI_SCHEME": config.asterisk_scheme,
             "ASTERISK_ARI_SSL_VERIFY": "true" if config.asterisk_ssl_verify else "false",
@@ -3011,6 +3055,12 @@ async def save_setup_config(config: SetupConfig):
             "AI_ROLE": config.ai_role,
             "GREETING": config.greeting,
         }
+        if config.asterisk_password is not None:
+            env_updates[ARI_PASSWORD_ENV] = config.asterisk_password
+        if config.deployment_topology and config.audio_transport in {"audiosocket", "externalmedia"}:
+            key = "AUDIOSOCKET_ADVERTISE_HOST" if config.audio_transport == "audiosocket" else "EXTERNAL_MEDIA_ADVERTISE_HOST"
+            # Runtime environment overrides YAML for these two fields.
+            env_updates[key] = config.media_advertise_host if config.deployment_topology == "remote" else "127.0.0.1"
         
         if config.openai_key:
             env_updates["OPENAI_API_KEY"] = config.openai_key
@@ -3136,6 +3186,23 @@ async def save_setup_config(config: SetupConfig):
                 elif llm_model and llm_model.get("model_path"):
                     env_updates["LOCAL_LLM_MODEL_PATH"] = _safe_join_under_dir("/app/models/llm", llm_model["model_path"])
 
+        # Validate the existing Agent selector with the newly requested app before
+        # changing configuration or downgrading a previously verified setup.
+        from services.onboarding import handoff
+        candidate = copy.deepcopy(yaml_config or {})
+        candidate["asterisk"] = {"app_name": config.asterisk_app}
+        try:
+            handoff(candidate)
+        except ValueError:
+            raise HTTPException(400, "Invalid default Agent configuration. Check its identifier and settings in Agents.") from None
+
+        # Back up only after pure validation. A failed multi-file save must never
+        # retain a previously verified marker once configuration writes begin.
+        if os.path.exists(ENV_PATH):
+            shutil.copy2(ENV_PATH, f"{ENV_PATH}.bak.{timestamp}")
+        if os.path.exists(CONFIG_PATH):
+            shutil.copy2(CONFIG_PATH, f"{CONFIG_PATH}.bak.{timestamp}")
+        write_state("in_progress")
         upsert_env_vars(ENV_PATH, env_updates, header="Setup Wizard")
 
         # 2. Update ai-agent.yaml - APPEND MODE
@@ -3143,19 +3210,9 @@ async def save_setup_config(config: SetupConfig):
         # If provider doesn't exist, create full config
         # Don't auto-disable other providers (user manages via Dashboard)
         # Read merged config (base + local override) so wizard sees operator changes.
-        compute_local_override_fn = None
-        try:
-            from api.config import _read_merged_config_dict, _read_base_config_dict, _compute_local_override
-            yaml_config = _read_merged_config_dict()
-            base_config = _read_base_config_dict()
-            compute_local_override_fn = _compute_local_override
-        except Exception as exc:
-            logger.warning("Wizard config helper import failed; using fallback override diff: %s", exc)
-            yaml_config = None
-            base_config = None
-        if not yaml_config and os.path.exists(CONFIG_PATH):
-            with open(CONFIG_PATH, "r") as f:
-                yaml_config = yaml.safe_load(f)
+        from api.config import _read_base_config_dict, _compute_local_override
+        base_config = _read_base_config_dict()
+        compute_local_override_fn = _compute_local_override
         pipeline_name = None
         if config.provider == "local_hybrid":
             llm_provider = (config.hybrid_llm_provider or "groq").lower()
@@ -3173,18 +3230,6 @@ async def save_setup_config(config: SetupConfig):
             def provider_exists(name: str) -> bool:
                 return name in providers and len(providers[name]) > 1  # More than just 'enabled'
 
-            selected_google_live_model = GOOGLE_LIVE_DEFAULT_MODEL
-            if config.provider == "google_live" and config.google_key:
-                discovered_model = await _discover_google_live_model(config.google_key)
-                if discovered_model:
-                    selected_google_live_model = discovered_model
-                    logger.info("Resolved Google Live model for setup: %s", selected_google_live_model)
-                else:
-                    logger.warning(
-                        "Could not resolve Google Live model during setup; falling back to default: %s",
-                        selected_google_live_model,
-                    )
-            
             # Full agent providers - clear active_pipeline when setting as default
             if config.provider in ["openai_realtime", "deepgram", "google_live", "elevenlabs_agent", "local", "grok"]:
                 yaml_config["default_provider"] = config.provider
@@ -3277,8 +3322,7 @@ async def save_setup_config(config: SetupConfig):
                         "model": "grok-voice-latest",
                         "voice": "eve",
                         "capabilities": ["stt", "llm", "tts"],
-                        # Audio: μ-law in / PCM16-24k out (xAI emits 24 kHz PCM16 regardless of
-                        # output_format declaration). See docs/Provider-Grok-Setup.md.
+                        # AVA telephony baseline: μ-law input and PCM16 at 24 kHz output.
                         "input_encoding": "ulaw",
                         "input_sample_rate_hz": 8000,
                         "provider_input_encoding": "ulaw",
@@ -3287,14 +3331,13 @@ async def save_setup_config(config: SetupConfig):
                         "output_sample_rate_hz": 24000,
                         "target_encoding": "ulaw",
                         "target_sample_rate_hz": 8000,
-                        "response_modalities": ["audio", "text"],
                         "turn_detection": {
                             "type": "server_vad",
                             "threshold": 0.5,
                             "silence_duration_ms": 1000,
                             "prefix_padding_ms": 300,
                         },
-                        "session_warn_after_seconds": 1680,  # 28 min (30-min xAI hard cap)
+                        "session_warn_after_seconds": 1680,  # 28-minute AVA warning threshold
                     })
                 providers["grok"]["greeting"] = config.greeting
                 providers["grok"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise. Always speak your responses out loud."
@@ -3403,8 +3446,23 @@ async def save_setup_config(config: SetupConfig):
                 asterisk_block = {}
                 yaml_config["asterisk"] = asterisk_block
             asterisk_block["app_name"] = config.asterisk_app
+            if config.audio_transport:
+                yaml_config["audio_transport"] = config.audio_transport
+            if config.deployment_topology:
+                transport = yaml_config.get("audio_transport", "audiosocket")
+                if transport in {"audiosocket", "externalmedia"}:
+                    # Configure both listener and callback address. ARI reachability
+                    # alone does not establish a return audio path from the PBX.
+                    block_name = "audiosocket" if transport == "audiosocket" else "external_media"
+                    bind_key = "host" if transport == "audiosocket" else "rtp_host"
+                    media = yaml_config.setdefault(block_name, {})
+                    remote = config.deployment_topology == "remote"
+                    media[bind_key] = "0.0.0.0" if remote else "127.0.0.1"
+                    media["advertise_host"] = config.media_advertise_host if remote else "127.0.0.1"
+                    if transport == "externalmedia":
+                        media["allowed_remote_hosts"] = [config.asterisk_server_ip or config.asterisk_host] if remote else ["127.0.0.1"]
             # Set allowed_remote_hosts when using hostname (for RTP security)
-            if config.asterisk_server_ip:
+            if config.asterisk_server_ip and not config.deployment_topology:
                 yaml_config.setdefault("external_media", {})["allowed_remote_hosts"] = [config.asterisk_server_ip]
 
             local_override = None
@@ -3433,9 +3491,17 @@ async def save_setup_config(config: SetupConfig):
                     )
                     local_override = {}
 
+            local_content = yaml.dump(local_override, default_flow_style=False, sort_keys=False)
+            try:
+                from api.config import _keep_local_comments
+
+                with open(LOCAL_CONFIG_PATH, "rb") as f:
+                    local_content = _keep_local_comments(f.read(), local_content)
+            except Exception:
+                pass  # No local file yet, or helper unavailable: write the plain dump
             atomic_write_text(
                 LOCAL_CONFIG_PATH,
-                yaml.dump(local_override, default_flow_style=False, sort_keys=False),
+                local_content,
                 mode_from_existing=True,
             )
 
@@ -3460,11 +3526,19 @@ async def save_setup_config(config: SetupConfig):
                 ),
             )
         
-        # Config saved - engine start will be handled by completion step UI
+        from services.onboarding import write_state, handoff
+        try:
+            saved_handoff = handoff(yaml_config or {})
+        except ValueError:
+            raise HTTPException(400, "Configuration was saved, but the default Agent handoff is invalid. Check its identifier and settings in Agents, then retry setup.") from None
+        write_state("configuration_saved")
+        saved_handoff["stage"] = "configuration_saved"
+        # Saving is distinct from engine readiness and an operator-confirmed call.
         return {
             "status": "success",
             "provider": config.provider,
             "starter_agents": starter_result,
+            "handoff": saved_handoff,
         }
     except HTTPException:
         raise
@@ -3473,27 +3547,14 @@ async def save_setup_config(config: SetupConfig):
 
 @router.post("/skip")
 async def skip_setup():
-    """
-    Skip the setup wizard by creating a minimal .env file
-    This allows advanced users to configure manually
-    """
-    try:
-        # Create minimal .env with a marker that setup was acknowledged
-        if not os.path.exists(ENV_PATH):
-            atomic_write_text(
-                ENV_PATH,
-                (
-                    "# Setup wizard skipped - configure manually\n"
-                    "ASTERISK_HOST=127.0.0.1\n"
-                    "ASTERISK_ARI_USERNAME=asterisk\n"
-                    "ASTERISK_ARI_PASSWORD=\n"
-                ),
-                mode_from_existing=True,
-            )
-        
-        return {"status": "success", "message": "Setup skipped successfully"}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    """Explicitly acknowledge manual setup without changing credentials/config."""
+    from api.config import _CONFIG_UPDATE_LOCK
+    from services.onboarding import write_state
+    def skip():
+        with _CONFIG_UPDATE_LOCK:
+            write_state("manual")
+    await asyncio.to_thread(skip)
+    return {"status": "success", "message": "Manual setup selected"}
 
 
 # ============== Backend Rebuild Endpoints ==============

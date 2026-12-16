@@ -1,3 +1,5 @@
+import ProviderCatalogNotice from './ProviderCatalogNotice';
+import { modelOptions, modelIds, providerDefault, providerVoices } from '../../../config/providerCatalog';
 import ConnectionRecoveryFields from './ConnectionRecoveryFields';
 import React from 'react';
 import ProviderCredentialsCard, { applyCredentialPatch } from './ProviderCredentialsCard';
@@ -5,22 +7,8 @@ import HelpTooltip from '../../ui/HelpTooltip';
 import OutputResamplerField from './OutputResamplerField';
 import { enforceOpenAIRealtimeGaAudioContract } from '../../../utils/providerAudioContracts';
 
-// Current GA Realtime model catalog. Verified against OpenAI's official model
-// pages on 2026-05-25:
-//   - https://developers.openai.com/api/docs/models/gpt-realtime
-//   - https://developers.openai.com/api/docs/models/gpt-realtime-1.5
-//   - https://developers.openai.com/api/docs/models/gpt-realtime-2
-//   - https://developers.openai.com/api/docs/models/gpt-realtime-mini
-// The Beta Realtime API and `gpt-4o-realtime-preview-*` model snapshots were
-// removed on 2026-05-12 / 2026-05-07 respectively. Operators with pinned legacy
-// values are rendered in a "Custom (legacy preview model — will not connect)"
-// optgroup so the form displays the YAML state honestly without swapping it.
-const OPENAI_REALTIME_MODELS = [
-    { value: 'gpt-realtime', label: 'GPT Realtime — stable conversational (~5–8¢/min)' },
-    { value: 'gpt-realtime-1.5', label: 'GPT Realtime 1.5 — best audio-in/audio-out quality' },
-    { value: 'gpt-realtime-2', label: 'GPT Realtime 2 — reasoning voice model (GPT-5-class, configurable effort)' },
-    { value: 'gpt-realtime-mini', label: 'GPT Realtime Mini — cost-optimized (~3¢/min)' },
-];
+// Generated from the verified provider catalog; explicit configured values are preserved.
+const OPENAI_REALTIME_MODELS = modelOptions('openai_realtime', 'realtime');
 
 // Known sunset preview model aliases — values OpenAI removed on 2026-05-07.
 // The legacy banner / "Custom (legacy — will not connect)" optgroup only
@@ -38,21 +26,7 @@ const isSunsetPreviewModel = (model: string | undefined): boolean => {
     return OPENAI_REALTIME_SUNSET_PREFIXES.some(prefix => model.startsWith(prefix));
 };
 
-// Realtime API voice catalog (10 voices). `cedar` + `marin` were added on
-// 2026-05-14 with the Realtime API GA launch and are Realtime-exclusive.
-// Voice membership is enforced by OpenAI's session.update accepted-values set.
-const OPENAI_REALTIME_VOICES = [
-    { value: 'alloy', label: 'Alloy — neutral, balanced' },
-    { value: 'ash', label: 'Ash — clear, direct' },
-    { value: 'ballad', label: 'Ballad — warm, storytelling' },
-    { value: 'cedar', label: 'Cedar — warm, natural (Realtime-exclusive, added 2026-05-14)' },
-    { value: 'coral', label: 'Coral — friendly, conversational' },
-    { value: 'echo', label: 'Echo — soft, calm' },
-    { value: 'marin', label: 'Marin — clear, professional (Realtime-exclusive, added 2026-05-14)' },
-    { value: 'sage', label: 'Sage — wise, authoritative' },
-    { value: 'shimmer', label: 'Shimmer — bright, optimistic' },
-    { value: 'verse', label: 'Verse — expressive, dynamic' },
-];
+const OPENAI_REALTIME_VOICES = providerVoices('openai_realtime', 'realtime').map(voice => ({ value: voice.id, label: voice.label }));
 
 interface OpenAIRealtimeProviderFormProps {
     config: any;
@@ -69,6 +43,9 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
         onChange({
             ...config,
             [parent]: {
+                ...(parent === 'turn_detection' && !config.turn_detection
+                    ? { type: 'server_vad', threshold: 0.5, silence_duration_ms: 500, prefix_padding_ms: 300 }
+                    : {}),
                 ...config[parent],
                 [field]: value,
             },
@@ -81,6 +58,9 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
             ? config.response_modalities
             : 'audio');
     const isGaApi = String(config.api_version || 'ga').toLowerCase() === 'ga';
+    const turnDetectionType = config.turn_detection?.type || 'server_vad';
+    const isSemanticVad = turnDetectionType === 'semantic_vad';
+    const unsupportedTurnDetection = !['server_vad', 'semantic_vad'].includes(turnDetectionType);
 
     return (
         <div className="space-y-6">
@@ -185,7 +165,7 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                     onChange(enforceOpenAIRealtimeGaAudioContract({
                                         ...config,
                                         api_version: apiVersion,
-                                        model: isGaModel ? config.model : 'gpt-realtime',
+                                        model: isGaModel ? config.model : providerDefault('openai_realtime', 'model'),
                                     }));
                                 } else {
                                     onChange({ ...config, api_version: apiVersion });
@@ -262,12 +242,9 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                             <HelpTooltip
                                 content={
                                     <>
-                                        <strong>Model</strong> — which Realtime model the WebSocket connects to. All four current GA options:
+                                        <strong>Model</strong> — which Realtime model the WebSocket connects to. Current supported choices:
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                            <li><code>gpt-realtime</code> — stable conversational baseline (~5–8¢/min)</li>
-                                            <li><code>gpt-realtime-1.5</code> — best audio-in/audio-out quality (per OpenAI's model page)</li>
-                                            <li><code>gpt-realtime-2</code> — reasoning voice model, GPT-5-class, configurable reasoning effort (slower + higher cost — better for hard requests)</li>
-                                            <li><code>gpt-realtime-mini</code> — cost-optimized (~3¢/min), good for high-volume</li>
+                                            {OPENAI_REALTIME_MODELS.map(model => <li key={model.value}><code>{model.value}</code>{model.label.includes('deprecated') ? ' — deprecated; choose a current model before retirement' : ''}</li>)}
                                         </ul>
                                         Preview models (<code>gpt-4o-realtime-preview-*</code>) were removed by OpenAI on 2026-05-07 — pinned values render in a "Custom (legacy)" optgroup but will not connect.
                                     </>
@@ -278,7 +255,7 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                         </div>
                         <select
                             className="w-full p-2 rounded border border-input bg-background"
-                            value={config.model || 'gpt-realtime'}
+                            value={config.model || providerDefault('openai_realtime', 'model')}
                             onChange={(e) => handleChange('model', e.target.value)}
                         >
                             <optgroup label="GA Models">
@@ -296,8 +273,25 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                 </optgroup>
                             )}
                         </select>
+                            <ProviderCatalogNotice provider="openai_realtime" model={config.model ?? providerDefault('openai_realtime', 'model')} />
                     </div>
 
+                    <div className="space-y-2">
+                        <label htmlFor="openai-realtime-reasoning" className="text-sm font-medium">Reasoning Effort</label>
+                        <select id="openai-realtime-reasoning" className="w-full p-2 rounded border border-input bg-background" disabled={!String(config.model ?? providerDefault('openai_realtime', 'model')).startsWith('gpt-realtime-2')} value={config.reasoning_effort ?? ''} onChange={event => handleChange('reasoning_effort', event.target.value || null)}>
+                            <option value="">Provider default</option>
+                            {['minimal', 'low', 'medium', 'high', 'xhigh'].map(value => <option key={value} value={value}>{value}</option>)}
+                        </select>
+                        <p className="text-xs text-muted-foreground">GPT Realtime 2 family only. Higher effort can increase latency. An existing value is preserved and omitted for older models.</p>
+                    </div>
+                    <div className="space-y-2">
+                        <label htmlFor="openai-realtime-input-transcription" className="text-sm font-medium">Input Transcription Model</label>
+                        <select id="openai-realtime-input-transcription" className="w-full p-2 rounded border border-input bg-background" value={config.input_transcription_model ?? providerDefault('openai_realtime', 'input_transcription_model')} onChange={event => handleChange('input_transcription_model', event.target.value)}>
+                            {config.input_transcription_model && !modelIds('openai_realtime', 'stt').includes(config.input_transcription_model) && <option value={config.input_transcription_model}>{config.input_transcription_model} (configured)</option>}
+                            {modelOptions('openai_realtime', 'stt').map(model => <option key={model.value} value={model.value}>{model.label}</option>)}
+                        </select>
+                        <p className="text-xs text-muted-foreground">Transcribes caller speech for history and tools; the Realtime model still handles the audio conversation. Test names and numbers after changing it.</p>
+                    </div>
                     <div className="space-y-2">
                         <div className="flex items-center gap-1.5">
                             <label className="text-sm font-medium">Default Voice</label>
@@ -422,15 +416,16 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                         <div className="space-y-2">
                             <div className="flex items-center gap-1.5">
-                                <label className="text-sm font-medium">Type</label>
+                                <label htmlFor="openai-turn-detection" className="text-sm font-medium">Type</label>
                                 <HelpTooltip
                                     content={
                                         <>
                                             <strong>Turn Detection Type</strong> — how the model decides the user is done speaking.
                                             <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                                <li><code>server_vad</code> — OpenAI's server-side voice activity detection (recommended for phone calls)</li>
-                                                <li><code>none</code> — push-to-talk; you must explicitly commit audio buffers. Not normal for telephony</li>
+                                                <li><code>server_vad</code> — detects turns using volume and silence; preserves existing call behavior.</li>
+                                                <li><code>semantic_vad</code> — estimates whether the caller has finished speaking; may wait longer on hesitant speech. Requires GA.</li>
                                             </ul>
+                                            Push to Talk is unsupported for AVA telephone calls.
                                         </>
                                     }
                                     link="https://platform.openai.com/docs/guides/realtime"
@@ -438,24 +433,43 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                 />
                             </div>
                             <select
+                                id="openai-turn-detection"
                                 className="w-full p-2 rounded border border-input bg-background"
-                                value={config.turn_detection?.type || 'server_vad'}
+                                value={turnDetectionType}
                                 onChange={(e) => handleNestedChange('turn_detection', 'type', e.target.value)}
                             >
                                 <option value="server_vad">Server VAD</option>
-                                <option value="none">None (Push to Talk)</option>
+                                <option value="semantic_vad" disabled={!isGaApi}>Semantic VAD</option>
+                                {unsupportedTurnDetection && <option value={turnDetectionType} disabled>Unsupported saved mode: {turnDetectionType}</option>}
                             </select>
+                            {unsupportedTurnDetection && <p role="alert" className="text-xs text-destructive">Choose Server VAD or Semantic VAD before saving. Push to Talk is unsupported.</p>}
                         </div>
+                        {isSemanticVad ? (
+                            <div className="space-y-2">
+                                <div className="flex items-center gap-1.5">
+                                    <label htmlFor="openai-vad-eagerness" className="text-sm font-medium">Eagerness</label>
+                                    <HelpTooltip content="Auto equals Medium. Low waits longer for the caller to continue; High responds sooner. This controls end-of-turn timing, not noise filtering. Server VAD tuning stays saved when switching modes." />
+                                </div>
+                                <select id="openai-vad-eagerness" className="w-full p-2 rounded border border-input bg-background"
+                                    value={config.turn_detection?.eagerness ?? 'auto'}
+                                    onChange={e => handleNestedChange('turn_detection', 'eagerness', e.target.value)}>
+                                    <option value="auto">Auto (Medium)</option>
+                                    <option value="low">Low — more patient</option>
+                                    <option value="medium">Medium</option>
+                                    <option value="high">High — faster response</option>
+                                </select>
+                            </div>
+                        ) : !unsupportedTurnDetection && (<>
                         <div className="space-y-2">
                             <div className="flex items-center gap-1.5">
-                                <label className="text-sm font-medium">Threshold (0.0 - 1.0)</label>
+                                <label htmlFor="openai-vad-threshold" className="text-sm font-medium">Threshold (0.0 - 1.0)</label>
                                 <HelpTooltip
                                     content={
                                         <>
                                             <strong>VAD Threshold</strong> — how confident VAD must be that audio is speech.
                                             <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                                 <li><code>0.3</code>–<code>0.5</code> — sensitive, picks up quiet callers but more false-starts on background noise</li>
-                                                <li><code>0.6</code> — balanced default for telephony</li>
+                                                <li><code>0.5</code> — default when this setting is omitted</li>
                                                 <li><code>0.7</code>–<code>0.9</code> — strict, fewer false triggers but may miss soft speech</li>
                                             </ul>
                                             Tune alongside Silence Duration and Prefix Padding.
@@ -466,23 +480,25 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                 />
                             </div>
                             <input
+                                id="openai-vad-threshold"
                                 type="number"
                                 step="0.1"
+                                min="0" max="1"
                                 className="w-full p-2 rounded border border-input bg-background"
-                                value={config.turn_detection?.threshold || 0.6}
+                                value={config.turn_detection?.threshold ?? 0.5}
                                 onChange={(e) => handleNestedChange('turn_detection', 'threshold', parseFloat(e.target.value))}
                             />
                         </div>
                         <div className="space-y-2">
                             <div className="flex items-center gap-1.5">
-                                <label className="text-sm font-medium">Silence Duration (ms)</label>
+                                <label htmlFor="openai-vad-silence" className="text-sm font-medium">Silence Duration (ms)</label>
                                 <HelpTooltip
                                     content={
                                         <>
                                             <strong>silence_duration_ms</strong> — how long the caller must stay silent before VAD declares end-of-turn.
                                             <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                                 <li><code>500</code> — snappy responses, but cuts off thinkers ("uhh…")</li>
-                                                <li><code>1000</code> — balanced default</li>
+                                                <li><code>1000</code> — shipped provider template; omitted fields use 200 ms</li>
                                                 <li><code>1500</code>–<code>2000</code> — patient, good for older callers or non-native speakers</li>
                                             </ul>
                                             Lower = lower latency; higher = fewer interruptions.
@@ -493,15 +509,17 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                 />
                             </div>
                             <input
+                                id="openai-vad-silence"
                                 type="number"
+                                min="0" step="1"
                                 className="w-full p-2 rounded border border-input bg-background"
-                                value={config.turn_detection?.silence_duration_ms || 1000}
+                                value={config.turn_detection ? (config.turn_detection.silence_duration_ms ?? 200) : 500}
                                 onChange={(e) => handleNestedChange('turn_detection', 'silence_duration_ms', parseInt(e.target.value))}
                             />
                         </div>
                         <div className="space-y-2">
                             <div className="flex items-center gap-1.5">
-                                <label className="text-sm font-medium">Prefix Padding (ms)</label>
+                                <label htmlFor="openai-vad-prefix" className="text-sm font-medium">Prefix Padding (ms)</label>
                                 <HelpTooltip
                                     content={
                                         <>
@@ -518,15 +536,44 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                 />
                             </div>
                             <input
+                                id="openai-vad-prefix"
                                 type="number"
+                                min="0" step="1"
                                 className="w-full p-2 rounded border border-input bg-background"
-                                value={config.turn_detection?.prefix_padding_ms || 300}
+                                value={config.turn_detection ? (config.turn_detection.prefix_padding_ms ?? 200) : 300}
                                 onChange={(e) => handleNestedChange('turn_detection', 'prefix_padding_ms', parseInt(e.target.value))}
                             />
                         </div>
+                        </>)}
+                        <div className="space-y-2">
+                            <div className="flex items-center gap-1.5">
+                                <label htmlFor="openai-noise-reduction" className="text-sm font-medium">Input Noise Reduction</label>
+                                <HelpTooltip content="Optional OpenAI filtering before provider VAD and model input. Off preserves existing behavior. Near field suits close microphones; Far field suits speakerphones or room microphones. Filtering may help false triggers but can suppress quiet speech. Requires GA; other providers and AVA's local VAD are unchanged." />
+                            </div>
+                            <select id="openai-noise-reduction" className="w-full p-2 rounded border border-input bg-background"
+                                value={config.noise_reduction?.type ?? 'off'} disabled={!isGaApi}
+                                onChange={e => handleChange('noise_reduction', e.target.value === 'off' ? null : { ...config.noise_reduction, type: e.target.value })}>
+                                <option value="off">Off (default)</option>
+                                <option value="near_field">Near field</option>
+                                <option value="far_field">Far field</option>
+                            </select>
+                        </div>
+                        {config.noise_reduction && (
+                            <div className="space-y-2">
+                                <div className="flex items-center gap-1.5">
+                                    <label htmlFor="openai-noise-strength" className="text-sm font-medium">Noise Reduction Strength (0.0 - 1.0)</label>
+                                    <HelpTooltip content="Higher values suppress more noise. Empty uses OpenAI's default of 1 on a new session. Zero is valid. Save provider changes and restart AI Engine after active calls finish." />
+                                </div>
+                                <input id="openai-noise-strength" type="number" min="0" max="1" step="0.1" disabled={!isGaApi}
+                                    className="w-full p-2 rounded border border-input bg-background" placeholder="Default (1)"
+                                    value={config.noise_reduction.strength ?? ''}
+                                    onChange={e => handleNestedChange('noise_reduction', 'strength', e.target.value === '' ? null : Number(e.target.value))} />
+                            </div>
+                        )}
                     </div>
+                    {!isGaApi && <p role="alert" className="text-xs text-destructive">Semantic VAD and input noise reduction require the GA API. Select GA before enabling these settings.</p>}
                     <p className="text-xs text-muted-foreground">
-                        <code>create_response</code> and <code>interrupt_response</code> are managed internally in GA mode.
+                        <code>create_response</code> and <code>interrupt_response</code> are managed internally in GA mode. Save changes, then restart AI Engine after active calls finish.
                     </p>
                 </div>
             </div>
@@ -889,12 +936,12 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                             <HelpTooltip
                                 content={
                                     <>
-                                        <strong>Input Gain Target RMS</strong> — target loudness (root-mean-square, 0.0–1.0) the AGC normalizes caller audio to.
+                                        <strong>Input Gain Target RMS</strong> — target RMS for inbound PCM audio (linear amplitude, 0–32767).
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                             <li><code>0</code> — AGC disabled, raw audio forwarded</li>
-                                            <li><code>0.05</code>–<code>0.1</code> — typical for quiet callers on mobile</li>
+                                            <li>Pair a measured target with Input Gain Max dB; gain starts at unity and adjusts gradually</li>
                                         </ul>
-                                        Helps soft-spoken callers be heard by VAD/STT without distorting loud ones (capped by Input Gain Max dB).
+                                        Gain follows a smoothed audio level, with a noise floor and peak headroom limit.
                                     </>
                                 }
                             />
@@ -914,8 +961,8 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                                     <>
                                         <strong>Input Gain Max dB</strong> — ceiling on AGC amplification, in decibels.
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                            <li><code>0</code> — disabled (no amplification cap, or AGC off)</li>
-                                            <li><code>12</code>–<code>20</code> dB — typical safety cap; prevents AGC from boosting silence/noise floor</li>
+                                            <li><code>0</code> — disabled (AGC off)</li>
+                                            <li><code>12</code>–<code>20</code> dB — maximum amplification; use Noise Floor RMS to exclude quiet gaps</li>
                                         </ul>
                                         Pair with Input Gain Target RMS; this is the brake on the gain knob.
                                     </>
@@ -928,6 +975,20 @@ const OpenAIRealtimeProviderForm: React.FC<OpenAIRealtimeProviderFormProps> = ({
                             value={config.input_gain_max_db || 0}
                             onChange={(e) => handleChange('input_gain_max_db', parseFloat(e.target.value))}
                         />
+                    </div>
+                    <div className="space-y-2">
+                        <label className="text-sm font-medium" htmlFor="input-gain-noise-floor">Input Gain Noise Floor RMS</label>
+                        <input
+                            id="input-gain-noise-floor"
+                            type="number"
+                            min={0}
+                            max={32767}
+                            step={1}
+                            className="w-full p-2 rounded border border-input bg-background"
+                            value={config.input_gain_noise_floor_rms ?? 200}
+                            onChange={(e) => handleChange('input_gain_noise_floor_rms', e.target.value ? parseInt(e.target.value, 10) : 200)}
+                        />
+                        <p className="text-xs text-muted-foreground">At or below this level, gain returns to unity. Default: 200. Applies only when input gain is enabled. Restart the AI Engine after saving.</p>
                     </div>
                 </div>
             </div>

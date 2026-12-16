@@ -1,3 +1,4 @@
+import { providerDefault } from '../config/providerCatalog';
 import { connectionRecoveryError } from '../utils/connectionRecovery';
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
@@ -24,6 +25,7 @@ import OllamaProviderForm from '../components/config/providers/OllamaProviderFor
 import OpenAIRealtimeProviderForm from '../components/config/providers/OpenAIRealtimeProviderForm';
 import DeepgramProviderForm from '../components/config/providers/DeepgramProviderForm';
 import GoogleLiveProviderForm from '../components/config/providers/GoogleLiveProviderForm';
+import { grokSpeechSettingsForSave } from '../utils/grokSpeechSettings';
 import GrokProviderForm from '../components/config/providers/GrokProviderForm';
 import OpenAIProviderForm from '../components/config/providers/OpenAIProviderForm';
 import ElevenLabsProviderForm from '../components/config/providers/ElevenLabsProviderForm';
@@ -205,11 +207,13 @@ const ProvidersPage: React.FC = () => {
             await axios.post('/api/config/yaml', { content: yaml.dump(sanitized) });
             setConfig(sanitized);
             await refetch();
+            return true;
         } catch (err) {
             console.error('Failed to save config', err);
             toast.error('Failed to save configuration', {
                 description: err instanceof Error ? err.message : undefined,
             });
+            return false;
         }
     };
 
@@ -293,10 +297,9 @@ const ProvidersPage: React.FC = () => {
                 capabilities: ['stt', 'llm', 'tts'],
                 // GA defaults — OpenAI sunset the Beta Realtime API on 2026-05-12
                 // and removed gpt-4o-realtime-preview-* on 2026-05-07. The
-                // OpenAI Realtime provider form lists all four current GA models
-                // (gpt-realtime, gpt-realtime-1.5, gpt-realtime-2, gpt-realtime-mini).
+                // OpenAI Realtime model choices are generated from the verified catalog.
                 api_version: 'ga',
-                model: 'gpt-realtime',
+                model: providerDefault('openai_realtime', 'model'),
                 voice: 'alloy',
                 input_encoding: 'ulaw',
                 input_sample_rate_hz: 8000,
@@ -315,7 +318,8 @@ const ProvidersPage: React.FC = () => {
                 // Pre-v6.5.0 the runtime hardcoded nova-3 regardless; v6.5.0 makes the listen
                 // model honor config and this default preserves that effective behavior.
                 model: 'nova-3',
-                tts_model: 'aura-2-thalia-en',
+                tts_model: providerDefault('deepgram', 'tts_model'),
+                tts_version: providerDefault('deepgram', 'tts_version'),
                 input_encoding: 'mulaw',
                 input_sample_rate_hz: 8000,
                 output_encoding: 'mulaw',
@@ -351,16 +355,14 @@ const ProvidersPage: React.FC = () => {
                 input_sample_rate_hz: 8000,
                 provider_input_encoding: 'ulaw',
                 provider_input_sample_rate_hz: 8000,
-                // xAI emits 24 kHz PCM16; we resample down to μ-law for Asterisk
+                // AVA's tested output baseline is PCM16 at 24 kHz.
                 output_encoding: 'linear16',
                 output_sample_rate_hz: 24000,
                 target_encoding: 'ulaw',
                 target_sample_rate_hz: 8000,
                 output_resampler: 'inherit',
-                response_modalities: ['audio', 'text'],
                 greeting: 'Hello, how can I help you today?',
                 instructions: 'You are a helpful AI assistant.',
-                turn_detection: { type: 'server_vad', threshold: 0.5, silence_duration_ms: 200, prefix_padding_ms: 200 },
                 session_warn_after_seconds: 1680,
             },
             elevenlabs_agent: {
@@ -387,7 +389,7 @@ const ProvidersPage: React.FC = () => {
                 capabilities: ['llm'],
                 api_key_env: 'GOOGLE_API_KEY',
                 llm_base_url: 'https://generativelanguage.googleapis.com/v1',
-                llm_model: 'gemini-2.5-flash',
+                llm_model: providerDefault('google', 'llm_model'),
             },
             telnyx_llm: {
                 enabled: false,
@@ -395,7 +397,7 @@ const ProvidersPage: React.FC = () => {
                 capabilities: ['llm'],
                 chat_base_url: 'https://api.telnyx.com/v2/ai',
                 api_key: '${TELNYX_API_KEY}',
-                chat_model: 'Qwen/Qwen3-235B-A22B',
+                chat_model: providerDefault('telnyx', 'chat_model'),
                 temperature: 0.7,
                 response_timeout_sec: 30.0,
             },
@@ -405,7 +407,7 @@ const ProvidersPage: React.FC = () => {
                 capabilities: ['llm'],
                 chat_base_url: 'https://api.deepseek.com',
                 api_key_env: 'DEEPSEEK_API_KEY',
-                chat_model: 'deepseek-v4-flash',
+                chat_model: providerDefault('deepseek', 'chat_model'),
                 temperature: 0.3,
                 max_tokens: 200,
                 response_timeout_sec: 30.0,
@@ -657,8 +659,7 @@ const ProvidersPage: React.FC = () => {
         const providerKey = isNewProvider ? finalName : editingProvider;
         if (!providerKey) return;
 
-        const newConfig = { ...config };
-        if (!newConfig.providers) newConfig.providers = {};
+        const newConfig = { ...config, providers: { ...config.providers } };
 
         if ((isNewProvider || editingProvider !== finalName) && newConfig.providers[finalName]) {
             toast.error(`Provider "${finalName}" already exists.`);
@@ -699,6 +700,14 @@ const ProvidersPage: React.FC = () => {
             // stale Beta audio pair after the operator switches to GA.
             providerData = enforceOpenAIRealtimeGaAudioContract(providerData);
         }
+        if (fullAgentKind === 'grok') {
+            try {
+                Object.assign(providerData, grokSpeechSettingsForSave(providerData));
+            } catch (error) {
+                toast.error(error instanceof Error ? error.message : 'Invalid Grok speech settings.');
+                return;
+            }
+        }
         if (fullAgentKind === 'deepgram') {
             const listenModel = String(providerData.model || 'nova-3').trim().toLowerCase();
             if (listenModel === 'nova-3' || listenModel === 'nova-2-phonecall') {
@@ -728,7 +737,7 @@ const ProvidersPage: React.FC = () => {
             const isLLMOnly = Array.isArray(providerData.capabilities) && providerData.capabilities.length === 1 && providerData.capabilities[0] === 'llm';
             if (isTelnyx && isLLMOnly) {
                 if (!providerData.chat_base_url) providerData.chat_base_url = 'https://api.telnyx.com/v2/ai';
-                if (!providerData.chat_model) providerData.chat_model = 'Qwen/Qwen3-235B-A22B';
+                if (!providerData.chat_model) providerData.chat_model = providerDefault('telnyx', 'chat_model');
                 if (providerData.temperature === undefined || providerData.temperature === null) providerData.temperature = 0.7;
                 if (!providerData.response_timeout_sec) providerData.response_timeout_sec = 30.0;
             }
@@ -770,8 +779,7 @@ const ProvidersPage: React.FC = () => {
 
         newConfig.providers[finalName] = providerData;
 
-        await saveConfig(newConfig);
-        updateEditingProvider(null);
+        if (await saveConfig(newConfig)) updateEditingProvider(null);
     };
 
     const handleTestConnection = async (name: string, providerData: any) => {
@@ -868,6 +876,13 @@ const ProvidersPage: React.FC = () => {
             return <GenericProviderForm config={providerForm} onChange={updateForm} isNew={isNewProvider} />;
         }
 
+        // Match the save path for named Grok instances, including keys such as sales_realtime.
+        const credKey = isNewProvider ? undefined : (editingProvider || undefined);
+        if (getEffectiveFullAgentKind(providerForm, providerName) === 'grok') {
+            return <GrokProviderForm config={providerForm} onChange={updateForm} providerKey={credKey}
+                baseConfig={providerName === 'grok' ? undefined : config.providers?.grok} />;
+        }
+
         // Local provider (including full agent mode) uses LocalProviderForm
         if (providerForm.type === 'local' || providerName === 'local' || providerName.includes('local')) {
             return <LocalProviderForm config={providerForm} onChange={updateForm} />;
@@ -877,7 +892,6 @@ const ProvidersPage: React.FC = () => {
         // This ensures Deepgram, Google Live, etc. use their specific forms
         // Per-instance credentials require a saved YAML entry; pass `editingProvider`
         // when editing an existing provider, undefined for unsaved new ones.
-        const credKey = isNewProvider ? undefined : (editingProvider || undefined);
         if (providerName === 'deepgram' || providerName.includes('deepgram')) {
             return <DeepgramProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
         }
@@ -889,9 +903,6 @@ const ProvidersPage: React.FC = () => {
         }
         if (providerName === 'openai_realtime' || providerName.includes('realtime')) {
             return <OpenAIRealtimeProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
-        }
-        if (providerName === 'grok' || providerName.includes('grok') || providerForm.type === 'grok') {
-            return <GrokProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
         }
         if (providerName.includes('elevenlabs')) {
             return <ElevenLabsProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
@@ -908,8 +919,6 @@ const ProvidersPage: React.FC = () => {
                 return <DeepgramProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
             case 'google_live':
                 return <GoogleLiveProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
-            case 'grok':
-                return <GrokProviderForm config={providerForm} onChange={updateForm} providerKey={credKey} />;
             case 'openai':
                 return <OpenAIProviderForm config={providerForm} onChange={updateForm} />;
             case 'elevenlabs_agent':
@@ -1585,9 +1594,9 @@ const ProvidersPage: React.FC = () => {
                                 doc: 'https://platform.openai.com/docs/guides/realtime',
                                 tooltip: (
                                     <>
-                                        <strong>OpenAI Realtime</strong> — native speech-to-speech with the <code>gpt-realtime</code> model family (gpt-realtime, gpt-realtime-1.5, gpt-realtime-2, gpt-realtime-mini).
+                                        <strong>OpenAI Realtime</strong> — native speech-to-speech with the <code>gpt-realtime</code> model family (current default: gpt-realtime-2.1).
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                            <li>~5–8¢/min (gpt-realtime) · ~3¢/min (gpt-realtime-mini)</li>
+                                            <li>Usage-based pricing varies by model and audio/text token mix.</li>
                                             <li>10 voices (alloy, echo, ash, ballad, cedar, coral, marin, sage, shimmer, verse)</li>
                                             <li>Server-side VAD, native barge-in</li>
                                             <li>Most natural conversational quality</li>
@@ -1599,11 +1608,11 @@ const ProvidersPage: React.FC = () => {
                             {
                                 id: 'deepgram',
                                 name: 'Deepgram',
-                                desc: 'Nova-3 STT + Aura-2 TTS voice agent (Flux available)',
+                                desc: 'Nova/Flux STT and Aura/Flux TTS voice agent',
                                 doc: 'https://developers.deepgram.com/docs/voice-agent',
                                 tooltip: (
                                     <>
-                                        <strong>Deepgram Voice Agent</strong> — Nova-3 STT + Aura-2 TTS, with built-in Think stage for reasoning.
+                                        <strong>Deepgram Voice Agent</strong> — Nova/Flux STT and Aura/Flux TTS, with a managed reasoning model.
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                             <li>~8¢/min</li>
                                             <li>Lowest STT latency (Nova-3)</li>
@@ -1653,16 +1662,15 @@ const ProvidersPage: React.FC = () => {
                             {
                                 id: 'grok',
                                 name: 'xAI Grok Voice Agent',
-                                desc: 'Grok Voice (μ-law direct, 5 named voices, 30-min session cap)',
-                                doc: 'https://docs.x.ai/developers/model-capabilities/audio/voice-agent',
+                                desc: 'Grok Voice (μ-law direct, built-in and cloned voices)',
+                                doc: 'https://docs.x.ai/developers/models/speech-to-speech',
                                 tooltip: (
                                     <>
-                                        <strong>xAI Grok Voice Agent</strong> — newest cloud option.
+                                        <strong>xAI Grok Voice Agent</strong>
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
-                                            <li>~5¢/min ($3/hr flat)</li>
-                                            <li>5 named voices (eve, ara, rex, sal, leo) + custom cloned IDs</li>
+                                            <li>Built-in xAI voices and custom cloned IDs</li>
                                             <li>μ-law direct @ 8 kHz — no resampling for telephony</li>
-                                            <li>30-minute hard session cap (xAI limit)</li>
+                                            <li>Configurable speech speed, transcription hints and pronunciations</li>
                                             <li>Multi-instance ready (per-tenant keys via secret files)</li>
                                             <li>Requires <code>XAI_API_KEY</code></li>
                                         </ul>
@@ -1766,7 +1774,7 @@ const ProvidersPage: React.FC = () => {
                                         <strong>Google Gemini LLM</strong> — modular LLM slot for post-call summaries and pipelines.
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                             <li>Native Google <code>generateContent</code> API</li>
-                                            <li>Default model: <code>gemini-2.5-flash</code></li>
+                                            <li>Default model: <code>gemini-3.8-flash</code></li>
                                             <li>Free-tier availability depends on Google account, region, and quota</li>
                                             <li>Requires <code>GOOGLE_API_KEY</code></li>
                                         </ul>
@@ -1783,7 +1791,7 @@ const ProvidersPage: React.FC = () => {
                                         <strong>Telnyx LLM</strong> — modular LLM slot. Use inside a Pipeline alongside any STT/TTS.
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                             <li>OpenAI-compatible <code>/chat/completions</code> endpoint</li>
-                                            <li>Default model: <code>Qwen/Qwen3-235B-A22B</code></li>
+                                            <li>Default model: <code>{providerDefault('telnyx', 'chat_model')}</code></li>
                                             <li>Pay per token (~$0.40 / 1M input)</li>
                                             <li>Requires <code>TELNYX_API_KEY</code></li>
                                         </ul>
@@ -1800,7 +1808,7 @@ const ProvidersPage: React.FC = () => {
                                         <strong>DeepSeek LLM</strong> — modular LLM slot for post-call summaries and pipelines.
                                         <ul className="list-disc pl-4 mt-1 space-y-0.5">
                                             <li>Official OpenAI-compatible <code>/chat/completions</code> endpoint</li>
-                                            <li>Default model: <code>deepseek-v4-flash</code></li>
+                                            <li>Default model: <code>{providerDefault('deepseek', 'chat_model')}</code></li>
                                             <li>Also supports <code>deepseek-v4-pro</code></li>
                                             <li>Requires <code>DEEPSEEK_API_KEY</code></li>
                                         </ul>

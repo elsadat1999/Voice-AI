@@ -6,7 +6,7 @@
   <img alt="AVA Core — AI Voice Agent for Asterisk" src="assets/banner_light_mode.png?v=9" width="100%">
 </picture>
 
-[![Version](https://img.shields.io/badge/version-7.6.4-blue.svg)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases)
+[![Version](https://img.shields.io/badge/version-7.7.7-blue.svg)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases)
 [![CI](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Discord](https://dcbadge.limes.pink/api/server/ysg8fphxUe?style=plastic)](https://discord.gg/ysg8fphxUe)
@@ -37,36 +37,51 @@ Asterisk 18+ / FreePBX system with ARI enabled. Cloud configurations start with
 transports require newer Asterisk versions or additional modules.
 
 **Already running AVA?** Follow the
-[v7.6.4 upgrade guide](docs/INSTALLATION.md#upgrade-to-v764-existing-checkout)
-instead of cloning another installation.
+[v7.7.7 upgrade guide](docs/INSTALLATION.md#upgrade-to-v777-existing-checkout)
+instead of cloning another installation. Planning for AVA 8.0? Update to 7.7.7 first, then run [Prepare for 8.0](docs/PREPARE_FOR_8.md).
 
 On the AVA host:
 
+Use the commands below once v7.7.7 appears in GitHub Releases. Until then, use
+the guide from the latest published release. v7.7.1 and earlier checkouts use
+the [older-checkout recovery](docs/CLI_TOOLS_GUIDE.md#standalone-compose-and-older-helpers).
+
 ```bash
-git clone --branch v7.6.4 https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v7.7.7 https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 sudo ./preflight.sh --apply-fixes
-docker compose -p asterisk-ai-voice-agent up -d --build admin_ui
+./install.sh --ui
 ```
 
-Preflight prepares `.env`, generates the JWT secret, and checks PBX/media
-permissions. Review its findings before continuing.
+Review preflight's findings before continuing. The installer rechecks Docker
+build readiness as your current user, prepares `.env`, and builds/starts only the
+Admin UI. It selects Compose automatically and handles the scoped
+`network.host` entitlement retry. Builds use the active Docker context's built-in
+builder unless you explicitly set `BUILDX_BUILDER`. No preliminary `docker pull`
+or custom insecure builder is required. See [build troubleshooting](docs/BUILD_TROUBLESHOOTING.md).
 
 Open `http://<server-ip>:3003`. Retrieve the one-time admin password:
 
 ```bash
-docker compose -p asterisk-ai-voice-agent logs admin_ui | grep -i password
+docker logs admin_ui | grep -i password
 ```
 
-Change the password at first login. **Restrict port 3003 to trusted access** using
+Sign in as **admin** and change the password at first login. **Restrict port 3003 to trusted access** using
 a firewall, VPN, or an authenticated TLS reverse proxy; do not expose plain HTTP
 admin access to the public internet.
 
-Complete the Setup Wizard, configure the generated Asterisk dialplan, and start
-the AI Engine as described in the [installation guide](docs/INSTALLATION.md).
-Verify engine health and make a test call before routing callers to the agent.
+Complete the Setup Wizard, then follow [First successful call](docs/FIRST_CALL.md)
+for engine readiness, the generated dialplan, FreePBX/plain-Asterisk routing, and
+a verified two-way conversation. Saving settings alone does not complete setup.
 The guide also covers CLI/manual installation, permissions, and recovery;
 [local AI setup](docs/LOCAL_ONLY_SETUP.md) covers CPU/GPU configurations.
+
+### OpenAI-compatible transcription
+
+The Admin API can expose local STT through authenticated OpenAI-compatible
+endpoints, without cloud fallback or a transcription UI. See the
+[transcription guide](docs/OpenAI-Compatible-Transcription.md) for setup,
+supported backends, limits and live-call priority.
 
 <a id="-features"></a>
 <a id="-why-asterisk-ai-voice-agent"></a>
@@ -81,8 +96,9 @@ The guide also covers CLI/manual installation, permissions, and recovery;
   History, filter/export records, and manage updates through the Admin UI.
 - **Telephony tools:** transfers, extension availability, voicemail, and hangup
   controls integrated with Asterisk.
-- **Business integrations:** Google/Microsoft calendars, email, HTTP tools, and
-  MCP tools with per-Agent access controls.
+- **Business integrations:** Google/Microsoft calendars, opt-in Teams meetings,
+  Calendly booking, Pushover, email, HTTP summaries, MCP, and optional
+  [A2A delegation](docs/A2A-Agent-Tool.md) with per-Agent access controls.
 - **Cloud, hybrid, or local operation:** choose where audio and model inference
   run. Hybrid deployments still send the configured inputs to cloud services.
 - **Operational diagnostics:** CLI health checks, sanitized support packages,
@@ -98,7 +114,7 @@ The guide also covers CLI/manual installation, permissions, and recovery;
 
 Model availability, tools, latency, and transport support vary by configuration.
 Use the [compatibility matrix](docs/Transport-Mode-Compatibility.md) and
-[release validation evidence](docs/baselines/golden/v7.6.4-validation-matrix.md)
+[release validation evidence](docs/baselines/golden/v7.7.7-validation-matrix.md)
 rather than assuming every provider/transport combination is qualified.
 
 AudioSocket and ExternalMedia RTP are configuration-dependent; Media WebSocket
@@ -153,15 +169,28 @@ The core services are `ai_engine` and `admin_ui`; `local_ai_server` and
 
 <a id="-whats-new"></a>
 
-### Latest release: v7.6.4
+### v7.7.7 highlights
 
-- Safer HTTP-tool templates with single-pass substitution and protected call data.
-- Farewell and transfer-recovery fixes that prevent stale hangups.
-- Compatible Admin dependency updates and refreshed upgrade guidance.
+- Last 7.x release; replaces 7.7.6 as the stepping stone to AVA 8.0.
+- Fixes the 7.7.6 Updates page, which crashed after **Check updates** on servers whose storage check reported no warnings and took Prepare for 8.0 down with it.
+- First hop from 7.7.5 on servers with the containerd image store (Docker 28+, FreePBX 17): the 7.7.x target is accepted with a warning instead of a refusal, the refusal text and storage guides are followable, and a completed command-line update no longer leaves `update.lock` behind.
+- Prepare for 8.0 gives its server observation a realistic budget, so Agents and settings, active calls and backup are observed on slower hosts.
+- Deepgram Voice Agent: new configurations default to the `gpt-4o-mini` Think model, which works with function tools; existing settings are unchanged.
+- `agent setup` leaves quoted `.env` values it did not change intact and applies the audio transport and port you choose; Call History transcript search finds non-English text (contributed by Abhishek Sharma).
+
+### v7.7.6 highlights
+
+- Prepare for 8.0 on Updates, with seven checks and advisory backup verification.
+- Matching `agent prepare-8` checks and guarded major updates with current preparation.
+- Update-only preflight and ownership recovery, with the 7.x Compose layout retained.
+- Google greeting, OpenAI Semantic VAD/noise reduction and Local AI speech improvements.
+
+7.7.6 was published on 2026-12-05 after 14 validated live calls; its validation
+matrix records what was and was not run.
 
 See the [changelog](CHANGELOG.md) for detailed changes and contributor credit,
 [GitHub Releases](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases)
-for artifacts, and [migration notes](docs/MIGRATION.md#v763-to-v764) before upgrading.
+for artifacts, and [migration notes](docs/MIGRATION.md#v776-to-v777) before upgrading.
 Earlier release notes remain in the changelog and versioned repository history.
 
 <a id="-contributing"></a>
@@ -198,7 +227,7 @@ context. All contributions still require appropriate testing and review.
 <tr>
 <td align="center"><a href="https://github.com/exaland"><img src="https://github.com/exaland.png" width="60" alt="exaland"><br><sub><b>exaland</b></sub></a><br>Outbound .ULAW Compatibility</td>
 <td align="center"><a href="https://github.com/YosefAdPro"><img src="https://github.com/YosefAdPro.png" width="60" alt="YosefAdPro"><br><sub><b>YosefAdPro</b></sub></a><br>Agents API/OpenAPI</td>
-<td align="center"><a href="https://github.com/cswilsnetex"><img src="https://github.com/cswilsnetex.png" width="60" alt="cswilsnetex"><br><sub><b>Chris Wilson</b></sub></a><br>Google Live, Transfer Handoff, Admin UI</td>
+<td align="center"><a href="https://github.com/cswilsnetex"><img src="https://github.com/cswilsnetex.png" width="60" alt="cswilsnetex"><br><sub><b>Chris Wilson</b></sub></a><br>Transfers, AudioSocket, Calendar, Admin UI</td>
 <td align="center"><a href="https://github.com/Rea-PC08"><img src="https://github.com/Rea-PC08.png" width="60" alt="Rea-PC08"><br><sub><b>Rea-PC08</b></sub></a><br>Fish Audio TTS, Call History Filters</td>
 <td align="center"><a href="https://github.com/arnavp27"><img src="https://github.com/arnavp27.png" width="60" alt="arnavp27"><br><sub><b>Arnav Patil</b></sub></a><br>Admin UI Accessibility, Numeric Alignment, Empty States</td>
 </tr>
@@ -206,19 +235,43 @@ context. All contributions still require appropriate testing and review.
 <td align="center"><a href="https://github.com/alceops"><img src="https://github.com/alceops.png" width="60" alt="alceops"><br><sub><b>Alce</b></sub></a><br>OpenAI Streaming Timeouts</td>
 <td align="center"><a href="https://github.com/Genmin"><img src="https://github.com/Genmin.png" width="60" alt="Genmin"><br><sub><b>Joey Roth</b></sub></a><br>OpenAI Tool-call Tests</td>
 <td align="center"><a href="https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/commit/3053c616"><img src="https://img.shields.io/badge/contributor-Ivan%20Garcia-blue" alt="Ivan Garcia contributor badge"><br><sub><b>Ivan Garcia</b></sub></a><br>Azure STT/TTS, OpenAI GA Tools</td>
+<td align="center"><a href="https://github.com/pcbeingused333"><img src="https://github.com/pcbeingused333.png" width="60" alt="pcbeingused333"><br><sub><b>alexcastgonz</b></sub></a><br>Pipeline Tool Calls, Google/Ollama, CLI</td>
+<td align="center"><a href="https://github.com/lucamancusodev"><img src="https://github.com/lucamancusodev.png" width="60" alt="lucamancusodev"><br><sub><b>lucamancusodev</b></sub></a><br>Transfer Reports, Notification Requirements</td>
 </tr>
 <tr>
-<td align="center"><a href="https://github.com/pi0n00r"><img src="https://github.com/pi0n00r.png" width="60" alt="pi0n00r"><br><sub><b>pi0n00r</b></sub></a><br>Local AI, Whisper, DTMF Privacy, MCP</td>
-<td align="center"><a href="https://github.com/MVECoder"><img src="https://github.com/MVECoder.png" width="60" alt="MVECoder"><br><sub><b>MVECoder</b></sub></a><br>Startup Recovery, Farewell Investigation</td>
+<td align="center"><a href="https://github.com/pi0n00r"><img src="https://github.com/pi0n00r.png" width="60" alt="pi0n00r"><br><sub><b>pi0n00r</b></sub></a><br>Local AI, Transcription, MCP, A2A</td>
+<td align="center"><a href="https://github.com/MVECoder"><img src="https://github.com/MVECoder.png" width="60" alt="MVECoder"><br><sub><b>MVECoder</b></sub></a><br>Grok, Fax and Lifecycle Reports</td>
 <td align="center"><a href="https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/commit/06f039dcf293128fa55478cb4bbd584fadf8f131"><img src="https://img.shields.io/badge/contributor-NC-blue" alt="NC contributor badge"><br><sub><b>NC</b></sub></a><br>Local AI Environment Parser</td>
 <td align="center"><a href="https://github.com/theluckystrike"><img src="https://github.com/theluckystrike.png" width="60" alt="theluckystrike"><br><sub><b>Michael (theluckystrike)</b></sub></a><br>Farewell Hangup Fix</td>
 <td align="center"><a href="https://github.com/kevinrossen"><img src="https://github.com/kevinrossen.png" width="60" alt="kevinrossen"><br><sub><b>Kevin Rossen</b></sub></a><br>HTTP Template Security</td>
+</tr>
+<tr>
+<td align="center"><a href="https://github.com/abaichuan1017"><img src="https://github.com/abaichuan1017.png" width="60" alt="abaichuan1017"><br><sub><b>Kai (abaichuan1017)</b></sub></a><br>Local Pipeline Diagnostics Docs</td>
+<td align="center"><a href="https://github.com/Andrew-Engelbrecht"><img src="https://github.com/Andrew-Engelbrecht.png" width="60" alt="Andrew-Engelbrecht"><br><sub><b>Andrew-Engelbrecht</b></sub></a><br>Inactivity Fallback Proposal and Upgrade Report</td>
+<td align="center"><a href="https://github.com/jjaroztegi"><img src="https://github.com/jjaroztegi.png" width="60" alt="jjaroztegi"><br><sub><b>jjaroztegi</b></sub></a><br>Media Reports and Reproduction</td>
+<td align="center"><a href="https://github.com/ibewackofreak"><img src="https://github.com/ibewackofreak.png" width="60" alt="ibewackofreak"><br><sub><b>ibewackofreak</b></sub></a><br>Docker Bootstrap Report</td>
+<td align="center"><a href="https://github.com/lucivan212"><img src="https://github.com/lucivan212.png" width="60" alt="lucivan212"><br><sub><b>lucivan212</b></sub></a><br>Recording Access Proposal</td>
+</tr>
+<tr>
+<td align="center"><a href="https://github.com/comedianhhh"><img src="https://github.com/comedianhhh.png" width="60" alt="comedianhhh"><br><sub><b>comedianhhh</b></sub></a><br>SenseVoice STT</td>
+<td align="center"><a href="https://github.com/LauraGPT"><img src="https://github.com/LauraGPT.png" width="60" alt="LauraGPT"><br><sub><b>LauraGPT</b></sub></a><br>SenseVoice Proposal</td>
+<td align="center"><a href="https://github.com/olliemaller"><img src="https://github.com/olliemaller.png" width="60" alt="olliemaller"><br><sub><b>olliemaller</b></sub></a><br>Local AI Audio Filtering and Kokoro GPU</td>
+<td align="center"><a href="https://github.com/Max-SVC"><img src="https://github.com/Max-SVC.png" width="60" alt="Max-SVC"><br><sub><b>Max-SVC</b></sub></a><br>Completion Destinations Proposal</td>
+<td align="center"><a href="https://github.com/mgmarino54-afk"><img src="https://github.com/mgmarino54-afk.png" width="60" alt="mgmarino54-afk"><br><sub><b>mgmarino54-afk</b></sub></a><br>Semantic VAD Proposal</td>
+</tr>
+<tr>
+<td align="center"><a href="https://github.com/stickytick"><img src="https://github.com/stickytick.png" width="60" alt="stickytick"><br><sub><b>stickytick</b></sub></a><br>Google Live MCP Schema Report</td>
+<td align="center"><a href="https://github.com/abhisheksharma001"><img src="https://github.com/abhisheksharma001.png" width="60" alt="abhisheksharma001"><br><sub><b>Abhishek Sharma</b></sub></a><br>Transcript Search, Setup Transport, .env Quoting</td>
 </tr>
 </table>
 
 See [CONTRIBUTORS.md](CONTRIBUTORS.md) for contribution details and historical
 credit. Commit-linked badges preserve attribution when no GitHub profile is
 linked; they do not imply a verified account identity.
+
+Additional commit-author credit:
+[![Debian contributor badge](https://img.shields.io/badge/contributor-Debian-blue)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/commit/8af035c7dedb1698bac0062833b913d068032985).
+This preserves an unmapped Git author label, not a verified additional person.
 
 ## AVA Operator
 

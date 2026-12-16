@@ -77,6 +77,8 @@ STREAMING_FIELDS = (
     "provider_grace_ms",
     "greeting_min_start_ms",
     "greeting_rtp_wait_ms",
+    "greeting_media_ready_delay_ms",
+    "greeting_media_ready_timeout_ms",
     "egress_swap_mode",
     "egress_force_mulaw",
     "pipeline_streaming_overlap",
@@ -125,6 +127,7 @@ BARGE_FIELDS = (
     "talk_detect_initial_protection_ms",
     "post_tts_end_protection_ms",
     "greeting_protection_ms",
+    "pre_greeting_input_suppress_ms",
     "provider_fallback_enabled",
     "provider_output_suppress_ms",
     "provider_output_suppress_extend_ms",
@@ -233,10 +236,20 @@ def build_call_diagnostics_snapshot(
                 "tool_config_hash": _get(session, "tool_config_hash"),
                 "no_input_policy": _pick(
                     _get(session, "no_input_policy", {}),
-                    ("enabled", "initial_timeout_sec", "grace_timeout_sec", "max_check_ins"),
+                    ("enabled", "initial_timeout_sec", "grace_timeout_sec", "max_check_ins",
+                     "timeout_action", "fallback_destination"),
                 ),
             },
         }
+        # OpenAI-only input filtering is operational metadata. Copy declared
+        # scalar keys, never an arbitrary vendor/config object into exports.
+        from src.config.provider_instances import provider_kind
+        if provider_kind(provider_name, provider_cfg) == "openai_realtime":
+            noise = _get(provider_cfg, "noise_reduction")
+            if noise is not None:
+                existing["configured"]["provider"]["noise_reduction"] = _pick(noise, ("type", "strength"))
+            elif isinstance(provider_cfg, dict) and "noise_reduction" in provider_cfg:
+                existing["configured"]["provider"]["noise_reduction"] = None
 
     resolved = existing.setdefault("resolved", {})
     resolved["voice"] = _get(session, "session_voice")
@@ -246,6 +259,10 @@ def build_call_diagnostics_snapshot(
     resolved["pipeline_name"] = _get(session, "pipeline_name")
     resolved["pipeline_components"] = deepcopy(dict(_get(session, "pipeline_components", {}) or {}))
     resolved["allowed_tools"] = sorted(str(name) for name in (_get(session, "allowed_tools", []) or []))
+    resolved["no_input_result"] = _pick(
+        _get(session, "no_input_state", {}),
+        ("timed_out", "timeout_action", "fallback_destination", "action_result"),
+    )
 
     existing["runtime"] = {
         "media_transport_kind": _get(session, "media_transport_kind"),

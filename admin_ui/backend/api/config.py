@@ -1,8 +1,14 @@
-from fastapi import APIRouter, HTTPException, UploadFile, File
+from fastapi import APIRouter, HTTPException, UploadFile, File, Depends, Request
+from services.private_inputs import PrivateInputRoute
 import yaml
 from yaml.constructor import ConstructorError
 from yaml.nodes import MappingNode, SequenceNode, ScalarNode
+from services.yaml_syntax import (
+    _RecursiveYamlAliasError, _NonFiniteYamlKeyError,
+    _assert_no_duplicate_yaml_keys, _safe_load_no_duplicates,
+)
 import errno
+import io
 import os
 import re
 import asyncio
@@ -12,6 +18,7 @@ import stat
 import tempfile
 import sys
 import threading
+import time
 import logging
 import math
 import json
@@ -19,15 +26,20 @@ import ssl
 import smtplib
 from copy import deepcopy
 from email.message import EmailMessage
-from contextlib import contextmanager
+from contextlib import contextmanager, closing, ExitStack
+from urllib.parse import urlsplit
 from pathlib import Path
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool, SecretStr
 from typing import Dict, Any, Optional, Union
 import settings
-
+import auth
 PROJECT_SOURCE_ROOT = Path(settings.PROJECT_ROOT)
 if str(PROJECT_SOURCE_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_SOURCE_ROOT))
+
+from services.secret_keys import is_secret_env_value, is_secret_key, redact_mapping
+from services.yaml_secrets import (CredentialDestinationError, check_persisted_aliases, credential_references, has_markers, inherited_aliases, mask_config, mask_yaml_secrets, recover_flat_override,
+                                   repair_revision, restore_config, restore_yaml_secrets)
 
 try:
     # The production Admin image copies the shared module into /app.
@@ -41,6 +53,9 @@ from src.fish_audio_url import (
     fish_audio_verification_url,
 )
 from src.config.loaders import substitute_braced_env_vars
+from src.config.provider_instances import PROVIDER_SECRETS_ROOT
+from src.utils.voice_catalog import full_agent_kind, provider_voice_meta
+from src.utils.provider_catalog import provider_catalog, provider_default
 from src.tools.execution_history import CALL_HISTORY_TOOL_REDACTION_MODES
 from services.provider_validation import (
     MODULAR_HTTP_KINDS, test_modular_provider,
@@ -49,7 +64,7 @@ from services.provider_validation import (
 # A11: Maximum number of backups to keep
 MAX_BACKUPS = 5
 
-router = APIRouter()
+router = APIRouter(route_class=PrivateInputRoute)
 logger = logging.getLogger(__name__)
 # Transactions call _write_local_config(), which re-enters this lock while
 # preserving the writer's direct-call safety for tests and synchronous helpers.
@@ -262,7 +277,10 @@ def _ai_engine_env_key(key: str) -> bool:
 def _local_ai_env_key(key: str) -> bool:
     return (
         _is_prefix(key, ("LOCAL_", "KROKO_", "FASTER_WHISPER_", "WHISPER_CPP_", "MELOTTS_", "KOKORO_"))
-        or key in ("SHERPA_MODEL_PATH", "HEALTH_API_TOKEN")
+        or key in (
+            "SHERPA_MODEL_PATH", "SHERPA_SENSE_VOICE_LANGUAGE", "SHERPA_SENSE_VOICE_USE_ITN",
+            "HEALTH_API_TOKEN",
+        )
         or key in _LIVE_STATUS_PUBLISHER_KEYS
     )
 
@@ -279,80 +297,6 @@ def _admin_ui_env_key(key: str) -> bool:
         or _is_prefix(key, ("UVICORN_", "ADMIN_UI_", "AAVA_HTTP_TOOL_TEST_", "VICIDIAL_"))
         or key in ("LIVE_STATUS_POLL_INTERVAL_SECONDS", "LIVE_STATUS_INITIAL_PROBE_TIMEOUT_SECONDS")
     )
-
-
-class _RecursiveYamlAliasError(ConstructorError):
-    """Raised when YAML aliases create a cycle in the configuration graph."""
-
-
-class _NonFiniteYamlKeyError(ConstructorError):
-    """Raised when a YAML mapping uses a non-JSON-compatible numeric key."""
-
-
-def _assert_no_duplicate_yaml_keys(
-    node: yaml.Node,
-    visiting: Optional[set[int]] = None,
-) -> None:
-    """
-    Detect duplicate mapping keys before calling yaml.safe_load().
-
-    We avoid yaml.load() here to keep CodeQL happy while still enforcing our
-    "no duplicate keys" constraint for Admin UI config edits.
-    """
-    if not isinstance(node, (MappingNode, SequenceNode)):
-        return
-
-    active = visiting if visiting is not None else set()
-    node_id = id(node)
-    if node_id in active:
-        raise _RecursiveYamlAliasError(
-            "while constructing the configuration",
-            node.start_mark,
-            "found recursive YAML alias",
-            node.start_mark,
-        )
-
-    active.add(node_id)
-    try:
-        if isinstance(node, MappingNode):
-            seen: dict[str, ScalarNode] = {}
-            for key_node, value_node in node.value:
-                # Config files use string keys; if not, fall back to a stable repr.
-                if isinstance(key_node, ScalarNode):
-                    if key_node.tag == "tag:yaml.org,2002:float":
-                        parsed_key = yaml.safe_load(key_node.value)
-                        if isinstance(parsed_key, float) and not math.isfinite(parsed_key):
-                            raise _NonFiniteYamlKeyError(
-                                "while constructing a mapping",
-                                node.start_mark,
-                                f"found non-finite numeric key ({key_node.value!r})",
-                                key_node.start_mark,
-                            )
-                    key = str(key_node.value)
-                else:
-                    key = str(key_node)
-                if key in seen:
-                    raise ConstructorError(
-                        "while constructing a mapping",
-                        node.start_mark,
-                        f"found duplicate key ({key!r})",
-                        key_node.start_mark,
-                    )
-                if isinstance(key_node, ScalarNode):
-                    seen[key] = key_node
-                _assert_no_duplicate_yaml_keys(value_node, active)
-        else:
-            for item in node.value:
-                _assert_no_duplicate_yaml_keys(item, active)
-    finally:
-        active.remove(node_id)
-
-
-def _safe_load_no_duplicates(content: str):
-    node = yaml.compose(content, Loader=yaml.SafeLoader)
-    if node is not None:
-        _assert_no_duplicate_yaml_keys(node)
-    return yaml.safe_load(content)
 
 
 class _RecursiveConfigAliasError(ValueError):
@@ -501,32 +445,302 @@ def _read_merged_config_dict() -> dict:
     if not os.path.exists(settings.CONFIG_PATH):
         return {}
     with open(settings.CONFIG_PATH, "r") as f:
-        base = _safe_load_no_duplicates(f.read()) or {}
+        base = _safe_load_no_duplicates(f.read())
+    if base is None:
+        base = {}
+    if not isinstance(base, dict):
+        raise HTTPException(400, "Invalid YAML. The base configuration must be a mapping.")
 
     if not os.path.exists(settings.LOCAL_CONFIG_PATH):
         return base
 
     try:
         with open(settings.LOCAL_CONFIG_PATH, "r") as f:
-            local = _safe_load_no_duplicates(f.read()) or {}
-    except (_RecursiveYamlAliasError, _NonFiniteYamlKeyError):
-        raise
-    except Exception:
+            local = _safe_load_no_duplicates(f.read())
+    except FileNotFoundError:
         return base
 
-    if not isinstance(local, dict):
+    if local is None:
         return base
+    if not isinstance(local, dict):
+        raise HTTPException(400, "Invalid YAML. The local configuration must be a mapping.")
 
     return _deep_merge_dicts(base, local)
 
 
-def _read_merged_config_content() -> str:
-    """Return the merged config as a YAML string (for display / validation)."""
-    merged = _read_merged_config_dict()
-    return yaml.dump(merged, default_flow_style=False, sort_keys=False) if merged else ""
+class _CommentsNotKept(Exception):
+    """The local file's comments cannot be carried safely; write the plain dump."""
 
 
-def _write_local_config(content: str) -> None:
+def _kind(value) -> str:
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, dict):
+        return "map"
+    if isinstance(value, list):
+        return "seq"
+    if value is None:
+        return "null"
+    return type(value).__name__
+
+
+def _same(a, b) -> bool:
+    """Equality that also tells ``True`` from ``1`` and ``1`` from ``1.0``."""
+    if _kind(a) != _kind(b):
+        return False
+    if isinstance(a, dict):
+        if {(_kind(k), k) for k in a} != {(_kind(k), k) for k in b}:
+            return False
+        return all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _to_round_trip(value):
+    """Convert plain data for the round-trip dumper, quoting strings such as
+    ``on`` that a YAML 1.1 reader would not load as text."""
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+    from ruamel.yaml.scalarstring import SingleQuotedScalarString
+
+    if isinstance(value, dict):
+        out = CommentedMap()
+        for k, v in value.items():
+            out[k] = _to_round_trip(v)
+        return out
+    if isinstance(value, list):
+        return CommentedSeq(_to_round_trip(v) for v in value)
+    if isinstance(value, str):
+        tag = yaml.SafeLoader.resolve(yaml.SafeLoader, ScalarNode, value, (True, False))
+        if tag != "tag:yaml.org,2002:str":
+            return SingleQuotedScalarString(value)
+    return value
+
+
+# ruamel keeps the comment lines that follow an entry on the token that ends
+# it: the end-of-line comment, then every full-line comment up to the next key.
+# For a nested block value that token sits on its last leaf; a flow value keeps
+# it on its own key. After a ``|`` or ``>`` block scalar there is no
+# end-of-line part.
+
+def _tail_slot(node, key):
+    from ruamel.yaml.comments import CommentedMap, CommentedSeq
+    from ruamel.yaml.scalarstring import FoldedScalarString, LiteralScalarString
+
+    value = node[key]
+    if isinstance(value, (CommentedMap, CommentedSeq)) and len(value) and not value.fa.flow_style():
+        last = list(value)[-1] if isinstance(value, CommentedMap) else len(value) - 1
+        return _tail_slot(value, last)
+    block = isinstance(value, (LiteralScalarString, FoldedScalarString))
+    return node, key, 0 if isinstance(node, CommentedSeq) else 2, block
+
+
+def _split_eol(text: str, block: bool = False):
+    if block:
+        return "", text
+    cut = text.find("\n") + 1
+    return (text[:cut], text[cut:]) if cut else (text, "")
+
+
+def _split_leading(text: str, column=None):
+    """Split *text* into what stays and the comment block that ends it, which
+    belongs to the key below at *column* (lines before a blank line, or at
+    another indent, belong to no key)."""
+    lines = text.splitlines(keepends=True)
+    cut = len(lines)
+    while cut:
+        line = lines[cut - 1]
+        body = line.lstrip(" ")
+        if not body.startswith("#") or (column is not None and len(line) - len(body) != column):
+            break
+        cut -= 1
+    return "".join(lines[:cut]), "".join(lines[cut:])
+
+
+def _key_column(node, key):
+    try:
+        return node.lc.key(key)[1]
+    except Exception:
+        return None
+
+
+def _take_tail(node, key) -> str:
+    owner, slot, pos, block = _tail_slot(node, key)
+    entry = owner.ca.items.get(slot)
+    if not entry or entry[pos] is None:
+        return ""
+    eol, rest = _split_eol(entry[pos].value, block)
+    # ruamel cannot emit an empty comment token, so drop it instead.
+    entry[pos] = _set_token(entry[pos], eol)
+    return rest
+
+
+def _give_tail(node, key, text: str, leading_column=False) -> None:
+    """Append *text* after the entry *key*. With *leading_column* set, first
+    drop the comment block above the next key at that column."""
+    from ruamel.yaml.error import CommentMark
+    from ruamel.yaml.tokens import CommentToken
+
+    owner, slot, pos, block = _tail_slot(node, key)
+    entry = owner.ca.items.setdefault(slot, [None, None, None, None])
+    token = entry[pos]
+    if token is None:
+        if text:
+            entry[pos] = CommentToken(("" if block else "\n") + text, CommentMark(0), None)
+        return
+    eol, rest = _split_eol(token.value, block)
+    if leading_column is not False:
+        rest = _split_leading(rest, leading_column)[0]
+    entry[pos] = _set_token(token, eol + rest + text)
+
+
+def _set_token(token, value: str):
+    token.value = value
+    return token if value else None
+
+
+def _delete_commented(node, key) -> None:
+    """Delete *key*, dropping its own comments and keeping the ones above the
+    next key where they were."""
+    from ruamel.yaml.error import CommentMark
+    from ruamel.yaml.tokens import CommentToken
+
+    keys = list(node)
+    index = keys.index(key)
+    column = _key_column(node, key)
+    tail = _take_tail(node, key)
+    if index:
+        _give_tail(node, keys[index - 1], tail, leading_column=column)
+    elif node.ca.comment and node.ca.comment[0] is not None:
+        # The parent key has an end-of-line comment: ruamel keeps the comment
+        # above this first key in that same token, shared with the parent.
+        token = node.ca.comment[0]
+        eol, rest = _split_eol(token.value)
+        lines = (_split_leading(rest, column)[0] + tail).splitlines(keepends=True)
+        pad = " " * (column or 0)
+        token.value = eol + "".join(pad + line.lstrip(" ") if line.strip() else line for line in lines)
+    else:
+        tokens = node.ca.comment[1] if node.ca.comment and node.ca.comment[1] else []
+        # These tokens hold their lines without the indent, so no column test.
+        above = _split_leading("".join(t.value for t in tokens))[0]
+        lines = (above + tail).splitlines(keepends=True)
+        # Comments above a first key are printed at the key's column.
+        fresh = [CommentToken(line.lstrip(" "), CommentMark(column or 0), None) for line in lines]
+        for token in tokens:
+            token.value = ""  # a parent entry may hold the same tokens
+        if node.ca.comment and node.ca.comment[1] is not None:
+            node.ca.comment[1][:] = fresh  # the parent entry shares this list
+        elif node.ca.comment:
+            node.ca.comment[1] = fresh
+        elif fresh:
+            node.ca.comment = [None, fresh]
+    del node[key]
+    if not len(node) and tail:
+        raise _CommentsNotKept("mapping emptied")
+
+
+def _sync_commented(target, desired: dict) -> None:
+    """Make round-trip mapping *target* equal *desired*, keeping its comments."""
+    for key in [k for k in target if k not in desired]:
+        _delete_commented(target, key)
+    added = [k for k in desired if k not in target]
+    for key, value in desired.items():
+        if key not in target:
+            continue
+        current = target[key]
+        if isinstance(value, dict) and isinstance(current, dict):
+            _sync_commented(current, value)
+        elif not _same(current, value):
+            tail = _take_tail(target, key)
+            target[key] = _to_round_trip(value)
+            _give_tail(target, key, tail)
+    if added:
+        tail = _take_tail(target, list(target)[-1]) if len(target) else ""
+        for key in added:
+            target[key] = _to_round_trip(desired[key])
+        _give_tail(target, added[-1], tail)
+
+
+def _guess_map_indent(text: str) -> int:
+    """Indent of the first nested mapping, as the file already uses it."""
+    parent = None
+    for line in text.splitlines():
+        body = line.strip()
+        if not body or body.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if parent is not None and indent > parent and not body.startswith("-"):
+            return indent - parent
+        parent = indent if body.endswith(":") else None
+    return 2
+
+
+_YAML_ENV_REFERENCE = re.compile(r"\$(?:\{|\w)")
+
+
+def _keep_local_comments(previous: bytes, content: str) -> str:
+    """
+    Carry comments from the current local file into *content*.
+
+    Callers build *content* with ``yaml.dump``, which drops every comment an
+    operator wrote in the file. Load the old file round-trip, change only the
+    keys that differ, and use the result if it loads to exactly the same data.
+    Otherwise *content* is returned unchanged.
+    """
+    try:
+        # The engine expands references in the YAML source before parsing.
+        # Quotes, layout and even comments can change the expanded document.
+        # Keep the plain dump when the file can depend on the engine's env.
+        if b"#" not in previous or _YAML_ENV_REFERENCE.search(content):
+            return content
+        text = previous.decode("utf-8")
+        if "\r" in text or _YAML_ENV_REFERENCE.search(text):
+            return content
+        desired = _safe_load_no_duplicates(content)
+        if not isinstance(desired, dict):
+            return content
+        if all(not line.strip() or line.lstrip().startswith("#") for line in text.splitlines()):
+            # Only comments so far, such as a starter template: keep them on top.
+            kept = text if text.endswith("\n") else text + "\n"
+            kept += content if desired else ""
+            return kept if _same(_safe_load_no_duplicates(kept) or {}, desired) else content
+        from ruamel.yaml import YAML
+        from ruamel.yaml.util import load_yaml_guess_indent
+
+        rt = YAML()
+        rt.preserve_quotes = True
+        # ruamel cannot keep how a long string was wrapped; writing it on one
+        # line changes fewer lines than re-wrapping it at another width.
+        rt.width = 4096
+        target, seq_indent, offset = load_yaml_guess_indent(text, yaml=rt)
+        if not isinstance(target, dict):
+            return content
+        map_indent = _guess_map_indent(text)
+        rt.indent(mapping=map_indent, sequence=seq_indent or map_indent, offset=offset or 0)
+        rt.representer.add_representer(
+            type(None), lambda r, _d: r.represent_scalar("tag:yaml.org,2002:null", "null")
+        )
+        first = next((s for s in (l.strip() for l in text.splitlines()) if s and not s.startswith("#")), "")
+        rt.explicit_start = first == "---"
+        _sync_commented(target, desired)
+        out = io.StringIO()
+        rt.dump(target, out)
+        kept = out.getvalue()
+        if not _same(_safe_load_no_duplicates(kept), desired):
+            return content
+        return kept
+    except Exception:
+        logger.debug("Could not keep comments in local config")
+        return content
+
+
+def _write_local_config(content: str, *, keep_comments: bool = True) -> None:
     """
     Write *content* to the local override config file.
 
@@ -534,13 +748,14 @@ def _write_local_config(content: str) -> None:
     and normally performs an atomic temp-file + rename write. Docker cannot
     replace a path that is itself a bind-mount target (``EBUSY``), so that
     topology falls back to a validated, fsynced in-place rewrite with automatic
-    rollback to the backup if the rewrite fails.
+    rollback to the backup if the rewrite fails. Comments in the existing
+    file are kept unless *keep_comments* is false.
     """
     with _CONFIG_UPDATE_LOCK:
-        _write_local_config_locked(content)
+        _write_local_config_locked(content, keep_comments=keep_comments)
 
 
-def _write_local_config_locked(content: str) -> None:
+def _write_local_config_locked(content: str, *, keep_comments: bool = True) -> None:
     """Persist local config while the process-wide writer lock is held."""
     import datetime
     dir_path = os.path.dirname(settings.LOCAL_CONFIG_PATH)
@@ -551,7 +766,7 @@ def _write_local_config_locked(content: str) -> None:
     previous_bytes: Optional[bytes] = None
     backup_path: Optional[str] = None
     if os.path.exists(settings.LOCAL_CONFIG_PATH):
-        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         backup_path = f"{settings.LOCAL_CONFIG_PATH}.bak.{timestamp}"
         with open(settings.LOCAL_CONFIG_PATH, "rb") as src:
             previous_bytes = src.read()
@@ -560,6 +775,8 @@ def _write_local_config_locked(content: str) -> None:
                 dst.flush()
                 os.fsync(dst.fileno())
         _rotate_backups(settings.LOCAL_CONFIG_PATH)
+        if keep_comments:
+            content = _keep_local_comments(previous_bytes, content)
 
     # Preserve permissions from existing local or base file
     original_mode = None
@@ -737,6 +954,7 @@ def _rotate_backups(base_path: str) -> None:
 
 class ConfigUpdate(BaseModel):
     content: str
+    repair_revision: Optional[str] = None
 
 @contextmanager
 def _temporary_dotenv(path: str, defaults: Dict[str, str] | None = None):
@@ -894,7 +1112,77 @@ def _assert_tool_emails_valid(content: str) -> None:
                     _check(v, f"{tool_name}.{key}_by_context.{ctx}")
 
 
-def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
+def _affected_provider_settings(previous: Dict[str, Any], desired: Dict[str, Any], effective: Dict[str, Any]) -> set[str]:
+    """Validate edited providers and routes' dependencies, leaving unused legacy entries alone."""
+    providers = desired.get("providers") or {}
+    old_providers = previous.get("providers") or {}
+    if not isinstance(providers, dict) or not isinstance(old_providers, dict):
+        return set()
+    affected = {str(name) for name, value in providers.items() if value != old_providers.get(name)}
+    pipelines = effective.get("pipelines") or {}
+
+    def include_component(component: Any, role: str) -> None:
+        if not isinstance(component, str):
+            return
+        component = component.strip()
+        if component in providers:
+            affected.add(component)
+        elif component.endswith(f"_{role}"):
+            # Legacy canonical roles can hydrate from a shared full
+            # provider when no explicit role block exists.
+            shared = component[:-(len(role) + 1)]
+            if shared in providers:
+                affected.add(shared)
+
+    def include_route(target: Any) -> None:
+        if not isinstance(target, str):
+            return
+        target = target.strip()
+        if target in providers:
+            affected.add(target)
+        pipeline = pipelines.get(target) if isinstance(pipelines, dict) else None
+        if isinstance(pipeline, dict):
+            for role in ("stt", "llm", "tts"):
+                include_component(pipeline.get(role), role)
+
+    removed = set(old_providers) - set(providers)
+    if removed and isinstance(pipelines, dict):
+        for pipeline in pipelines.values():
+            if not isinstance(pipeline, dict):
+                continue
+            for role in ("stt", "llm", "tts"):
+                component = pipeline.get(role)
+                if isinstance(component, str) and component.strip() in removed:
+                    # Deleting a referenced override changes the effective
+                    # dependency even if the pipeline itself is untouched.
+                    include_component(component, role)
+
+    for key in ("default_provider", "active_pipeline"):
+        if previous.get(key) != desired.get(key):
+            include_route(effective.get(key))
+    for section in ("pipelines", "contexts"):
+        old_entries, entries = previous.get(section) or {}, desired.get(section) or {}
+        if not isinstance(old_entries, dict) or not isinstance(entries, dict):
+            continue
+        for name, body in entries.items():
+            if body == old_entries.get(name):
+                continue
+            if section == "pipelines":
+                include_route(name)
+            if isinstance(body, dict):
+                effective_entries = effective.get(section)
+                effective_body = effective_entries.get(name) if isinstance(effective_entries, dict) else None
+                if not isinstance(effective_body, dict):
+                    effective_body = body
+                for key in ("provider", "default_provider", "pipeline"):
+                    include_route(effective_body.get(key))
+    # The canonical OpenAI speech/LLM roles inherit the shared block.
+    if "openai" in affected and providers.get("openai") != old_providers.get("openai"):
+        affected.update(name for name in ("openai_stt", "openai_llm", "openai_tts") if name in providers)
+    return affected
+
+
+def _validate_ai_agent_config(content: str, *, provider_names: Optional[set[str]] = None, previous_config: Optional[dict] = None) -> Dict[str, Any]:
     """
     Validate ai-agent.yaml content against the canonical AppConfig schema.
 
@@ -907,7 +1195,7 @@ def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
     try:
         parsed = _safe_load_no_duplicates(content) or {}
     except yaml.YAMLError as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid YAML: {str(exc)}")
+        raise _yaml_input_error(exc) from None
 
     if not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="Invalid YAML: expected a mapping at the document root")
@@ -924,7 +1212,7 @@ def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
 
     try:
         from pydantic import ValidationError
-        from src.config import AppConfig, load_config
+        from src.config import AppConfig, load_config, validate_provider_settings
         from src.config.provider_instances import validate_provider_instances
     except Exception as exc:
         raise HTTPException(
@@ -932,11 +1220,64 @@ def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
             detail=f"Server misconfiguration: cannot import config schema (src.config). Error: {exc}",
         )
 
+    # Native tool config is also saved by the normal full-document Tools/YAML flow.
+    # Reject invalid shapes without returning Pydantic input values (possible keys).
+    from src.tools.business.calendly_client import validate_config as validate_calendly_config
+    try:
+        validate_calendly_config((parsed.get("tools") or {}).get("calendly_calendar"))
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid Calendly configuration. Save credentials through the connection panel.") from None
+    from src.integrations.pushover import PushoverToolConfig
+    for block in ("tools", "in_call_tools"):
+        section = parsed.get(block)
+        if not isinstance(section, dict):
+            continue
+        for name, doc in section.items():
+            if isinstance(doc, dict) and doc.get("kind") == "pushover":
+                try:
+                    from .tools import _reserved_builtin_names, RESERVED_TOOL_NAMES
+                    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", str(name)) or name in _reserved_builtin_names() or name in RESERVED_TOOL_NAMES or str(name).startswith("mcp_"):
+                        raise ValueError()
+                    native = PushoverToolConfig.model_validate(doc)
+                    if (native.phase == "in_call") != (block == "in_call_tools"):
+                        raise ValueError()
+                except Exception:
+                    raise HTTPException(400, "Invalid managed Pushover tool configuration") from None
+            elif isinstance(doc, dict) and doc.get("kind") == "a2a_agent":
+                from src.tools.a2a_config import parse_a2a_agent_config
+                from src.tools.registry import ToolRegistry
+                from .tools import RESERVED_TOOL_NAMES, _reserved_builtin_names
+
+                if block != "in_call_tools":
+                    raise HTTPException(400, "A2A tools belong under in_call_tools")
+                if (
+                    name in RESERVED_TOOL_NAMES
+                    or name in _reserved_builtin_names()
+                    or name in ToolRegistry.TOOL_ALIASES
+                    or str(name).startswith("mcp_")
+                    or name in (parsed.get("tools") or {})
+                ):
+                    raise HTTPException(400, "A2A tool name is reserved or already in use")
+                try:
+                    parse_a2a_agent_config(name, doc)
+                    from services.a2a_tools import validate_document
+                    previous_doc = previous_config if previous_config is not None else _read_merged_config_dict()
+                    previous = ((previous_doc or {}).get("in_call_tools") or {}).get(name)
+                    validate_document(name, doc, previous)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(400, str(exc)) from None
+
     warnings: list[str] = []
 
     try:
         validate_provider_instances(parsed)
     except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        from src.tools.handoff_config import validate_handoff_config
+        validate_handoff_config(parsed.get("tools") or {})
+    except (ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 
     # Warn if user put credentials in YAML (they will be ignored by design).
@@ -982,9 +1323,24 @@ def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
 
     try:
         with _temporary_dotenv(settings.ENV_PATH, defaults=env_required_defaults):
-            load_config(tmp_path)
+            loaded = load_config(tmp_path)
+            if provider_names is None:
+                baseline = previous_config if previous_config is not None else _read_merged_config_dict()
+                affected = _affected_provider_settings(baseline or {}, parsed, loaded.model_dump())
+            else:
+                affected = provider_names
+            validate_provider_settings(loaded.providers, provider_names=affected)
     except ValidationError as exc:
-        raise HTTPException(status_code=400, detail=f"Config schema validation failed: {exc}")
+        errors = exc.errors(include_input=False, include_context=False)
+        problems = []
+        for error in errors:
+            location = ".".join(map(str, error["loc"]))
+            # Model-level validators include the setting path and recovery action
+            # in their first line. Nested Pydantic errors can embed raw input on
+            # subsequent lines, or after a "; got ..." suffix.
+            message = error["msg"].splitlines()[0].split("; got ", 1)[0]
+            problems.append(f"{location}: {message}" if location else message)
+        raise HTTPException(400, "Config schema validation failed: " + "; ".join(problems)) from None
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Config validation failed: {exc}")
     finally:
@@ -999,7 +1355,7 @@ def _validate_ai_agent_config(content: str) -> Dict[str, Any]:
     except Exception:
         pass
 
-    return {"warnings": warnings}
+    return {"warnings": warnings, "provider_settings_scope": sorted(affected)}
 
 
 def persist_config_content(
@@ -1028,6 +1384,7 @@ def persist_config_content(
 def _persist_config_content_locked(
     content: str,
     *,
+    recovery_baseline: Optional[dict] = None,
     trusted_profile_reset: Optional[tuple[str, Dict[str, Any]]] = None,
 ) -> dict:
     """Persist a complete config while the shared update lock is held."""
@@ -1039,8 +1396,17 @@ def _persist_config_content_locked(
     _assert_tool_emails_valid(content)
 
     # Validate YAML + schema before saving.
-    validation = _validate_ai_agent_config(content)
+    validation_options = {"previous_config": recovery_baseline} if recovery_baseline is not None else {}
+    validation = _validate_ai_agent_config(content, **validation_options)
     warnings = validation.get("warnings") or []
+    provider_scope = validation.get("provider_settings_scope")
+
+    def validate_migrated_content(migrated: str) -> Dict[str, Any]:
+        # Automatic format/secret migrations do not expand the operator's edit
+        # scope. Explicit credential changes were included by the initial pass.
+        if provider_scope is None:
+            return _validate_ai_agent_config(migrated, **validation_options)
+        return _validate_ai_agent_config(migrated, provider_names=set(provider_scope), **validation_options)
 
     # Parse desired merged config content from UI.
     new_parsed = _safe_load_no_duplicates(content) or {}
@@ -1055,18 +1421,19 @@ def _persist_config_content_locked(
 
     if normalize_legacy_openai_audio(new_parsed):
         content = yaml.dump(new_parsed, default_flow_style=False, sort_keys=False)
-        validation = _validate_ai_agent_config(content)
+        validation = validate_migrated_content(content)
         migrated_warnings = validation.get("warnings")
         warnings = warnings if migrated_warnings is None else migrated_warnings
 
-    if _migrate_inline_provider_secrets(new_parsed):
+    secret_writes = _migrate_inline_provider_secrets(new_parsed)
+    if secret_writes:
         content = yaml.dump(new_parsed, default_flow_style=False, sort_keys=False)
-        validation = _validate_ai_agent_config(content)
+        validation = validate_migrated_content(content)
         migrated_warnings = validation.get("warnings")
         warnings = warnings if migrated_warnings is None else migrated_warnings
 
     # Snapshot current merged config for hot-reload comparison
-    old_merged = _read_merged_config_dict()
+    old_merged = recovery_baseline if recovery_baseline is not None else _read_merged_config_dict()
 
     # Audio profiles are referenced from the independent Agent store. Guard
     # every persistence path (structured pages and Raw YAML), not only the
@@ -1077,13 +1444,56 @@ def _persist_config_content_locked(
         trusted_profile_reset=trusted_profile_reset,
     )
 
+    from services.a2a_tools import protect_assigned_tools
+    protect_assigned_tools(old_merged, new_parsed)
+
     # Convert desired merged config into a minimal local override (supports deletions).
     base = _read_base_config_dict()
     local_override = _compute_local_override(base, new_parsed)
     local_content = yaml.dump(local_override or {}, default_flow_style=False, sort_keys=False)
 
+    aliases = inherited_aliases(old_merged)
+    if aliases:
+        # PyYAML normally expands scalar anchors. Reuse one scalar node per
+        # previously protected value so an unrelated override edit keeps it private.
+        anchor_values = {value: value for value, _ in aliases.values()}
+
+        class AliasDumper(yaml.SafeDumper):
+            def ignore_aliases(self, data):
+                if isinstance(data, str) and data in anchor_values:
+                    return False
+                return super().ignore_aliases(data)
+
+            def represent_data(self, data):
+                if isinstance(data, str):
+                    data = anchor_values.get(data, data)
+                return super().represent_data(data)
+
+        local_content = yaml.dump(local_override or {}, Dumper=AliasDumper, sort_keys=False)
+        if not secret_writes and recovery_baseline is None and os.path.isfile(settings.LOCAL_CONFIG_PATH):
+            with open(settings.LOCAL_CONFIG_PATH, "rb") as source:
+                with_comments = _keep_local_comments(source.read(), local_content)
+            if with_comments != local_content:
+                try:
+                    check_persisted_aliases(aliases, _deep_merge_dicts(base, yaml.safe_load(with_comments)))
+                except ValueError:
+                    pass  # Use the plain dump when the previous layout detaches an alias.
+                else:
+                    local_content = with_comments
+        try:
+            check_persisted_aliases(aliases, _deep_merge_dicts(base, yaml.safe_load(local_content)))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+
     # Write to LOCAL override file (keeps base ai-agent.yaml clean for git)
-    _write_local_config(local_content)
+    for provider_key, credential_name, contents in secret_writes or ():
+        _write_provider_secret(provider_key, credential_name, contents)
+    if secret_writes or recovery_baseline is not None or aliases:
+        # Migrations discard comments that could contain old credentials. For
+        # aliases, the exact serialized layout was already checked above.
+        _write_local_config(local_content, keep_comments=False)
+    else:
+        _write_local_config(local_content)
 
     decision = classify_config_change(old_merged, new_parsed)
     recommended_method = decision.recommended_apply_method
@@ -1340,7 +1750,7 @@ async def reset_pipeline_audio(pipeline_name: str):
 @router.get("/")
 async def get_config():
     try:
-        safe = _redact_websocket_media_secrets(_read_merged_config_dict())
+        safe = public_config(_read_merged_config_dict())
     except _RecursiveYamlAliasError as exc:
         raise HTTPException(
             status_code=422,
@@ -1357,15 +1767,20 @@ async def get_config():
                 "configuration file by replacing .nan/.inf keys with ordinary text keys."
             ),
         ) from exc
+    except yaml.YAMLError as exc:
+        raise _yaml_input_error(exc) from None
     # Existing operator overrides may predate write-time validation. Return a
     # controlled, actionable response while leaving /yaml available for repair.
     _assert_finite_config_numbers(safe, status_code=422)
     return safe
 
 
-def _redact_websocket_media_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
-    """Defensively keep an accidentally hand-written WS secret out of API reads."""
-    safe = deepcopy(config)
+def public_config(config: Dict[str, Any], *, raw: bool = False) -> Dict[str, Any]:
+    """Omit forbidden credential inputs and mask supported inline credentials."""
+    safe = deepcopy(mask_config(config, raw=raw))
+    if isinstance(safe.get("tools"), dict) and "calendly_calendar" in safe["tools"]:
+        from src.tools.business.calendly_client import public_config
+        safe["tools"]["calendly_calendar"] = public_config(safe["tools"]["calendly_calendar"])
     websocket_media = safe.get("websocket_media") if isinstance(safe, dict) else None
     auth = websocket_media.get("auth") if isinstance(websocket_media, dict) else None
     if isinstance(auth, dict):
@@ -1373,6 +1788,38 @@ def _redact_websocket_media_secrets(config: Dict[str, Any]) -> Dict[str, Any]:
         # so operators know exactly which ai_engine env var is required.
         for key in ("password", "secret", "token"):
             auth.pop(key, None)
+    for block in ("tools", "in_call_tools"):
+        section = safe.get(block)
+        if not isinstance(section, dict):
+            continue
+        for doc in section.values():
+            if isinstance(doc, dict) and doc.get("kind") == "a2a_agent":
+                for secret in ("token", "bearer_token", "api_key"):
+                    doc.pop(secret, None)
+            if isinstance(doc, dict) and doc.get("kind") == "pushover":
+                for secret in ("token", "application_token", "app_token", "user", "user_key", "group_key", "key", "recipient_key"):
+                    doc.pop(secret, None)
+    for block in ("tools", "in_call_tools"):
+        section = safe.get(block)
+        if not isinstance(section, dict): continue
+        for doc in section.values():
+            if not isinstance(doc, dict) or doc.get("kind") != "pushover": continue
+            recipients = doc.get("recipients")
+            if isinstance(recipients, dict):
+                for entry in recipients.values():
+                    if isinstance(entry, dict):
+                        for key in ("key", "user", "user_key", "group_key", "recipient_key"):
+                            entry.pop(key, None)
+    pushover = safe.get("pushover") if isinstance(safe, dict) else None
+    if isinstance(pushover, dict):
+        for key in ("token", "application_token", "app_token"):
+            pushover.pop(key, None)
+        recipients = pushover.get("recipients")
+        if isinstance(recipients, dict):
+            for recipient in recipients.values():
+                if isinstance(recipient, dict):
+                    for key in ("key", "user", "user_key", "group_key"):
+                        recipient.pop(key, None)
     return safe
 
 
@@ -1412,122 +1859,242 @@ async def get_websocket_media_status():
         ) from exc
 
 
+def _yaml_input_error(exc):
+    # PyYAML's str(exc) includes source lines, including inline credentials.
+    mark = getattr(exc, "problem_mark", None)
+    location = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+    if isinstance(exc, _RecursiveYamlAliasError):
+        return HTTPException(400, f"Configuration contains a recursive YAML alias{location}")
+    return HTTPException(400, f"Invalid YAML{location}. Check the configuration file.")
+
+
+def _override_repair_snapshot():
+    """Inspect the broken operator-owned file. The shipped base stays read-only."""
+    from src.config import AppConfig
+
+    base_bytes = Path(settings.CONFIG_PATH).read_bytes()
+    try:
+        base = _safe_load_no_duplicates(base_bytes.decode())
+        if base is None:
+            base = {}
+        if not isinstance(base, dict):
+            raise ValueError()
+    except (ValueError, yaml.YAMLError) as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise HTTPException(400, f"Invalid YAML{loc}. Repair the shipped config/ai-agent.yaml on the server, then reload.") from None
+    local_path = Path(settings.LOCAL_CONFIG_PATH)
+    if not local_path.is_file():
+        return None
+    local_bytes = local_path.read_bytes()
+    text = ""
+    try:
+        text = local_bytes.decode()
+        local = _safe_load_no_duplicates(text)
+        if local is None or isinstance(local, dict):
+            return None
+        raise ValueError()
+    except (ValueError, yaml.YAMLError) as exc:
+        mark = getattr(exc, "problem_mark", None)
+        loc = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+
+    def parse_line(line):
+        try:
+            return _safe_load_no_duplicates(line)
+        except yaml.YAMLError:
+            raise ValueError() from None
+
+    allowed = set(AppConfig.model_fields) | {"password", "api_key", "token", "secret", "service_account_json", "log_level"}
+    recovered = recover_flat_override(text, parse_line, allowed)
+    original = yaml.safe_dump(recovered, sort_keys=False, allow_unicode=True)
+    repair = {"revision": repair_revision(base_bytes, local_bytes), "partial": bool(recovered),
+              "content": mask_yaml_secrets(original) if recovered else ""}
+    return base, original, {"message": f"Invalid YAML{loc} in ai-agent.local.yaml.", "repair": repair}
+
+
+def _repair_editor_override(content, revision):
+    with _CONFIG_UPDATE_LOCK:
+        snapshot = _override_repair_snapshot()
+        if snapshot is None or revision != snapshot[2]["repair"]["revision"]:
+            raise HTTPException(409, "Configuration changed. Reload before repairing.")
+        base, original, _ = snapshot
+        incoming = _safe_load_no_duplicates(content)
+        if not isinstance(incoming, dict):
+            raise HTTPException(400, "Enter a YAML mapping for the replacement override.")
+        try:
+            restored_text = restore_yaml_secrets(content, original)
+        except ValueError:
+            raise HTTPException(400, "Invalid repair placeholder. Reload before repairing.") from None
+        local = _safe_load_no_duplicates(restored_text)
+        desired = _deep_merge_dicts(base, local)
+        baseline = _deep_merge_dicts(base, _safe_load_no_duplicates(original))
+        return _persist_config_content_locked(yaml.safe_dump(desired, sort_keys=False),
+                                              recovery_baseline=baseline)
+
+
+def _save_editor_config(content):
+    # Resolve references under the writer lock so a concurrent password rotation
+    # cannot be reverted by an older form's unchanged marker.
+    with _CONFIG_UPDATE_LOCK:
+        incoming = _safe_load_no_duplicates(content)
+        if not isinstance(incoming, dict):
+            raise HTTPException(400, "Config YAML must be a mapping at the top level")
+        _assert_finite_config_numbers(incoming)
+        current = _read_merged_config_dict()
+        try:
+            restored = restore_config(incoming, current)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        if not _same(restored, incoming):
+            if _same(restored, current):
+                return {
+                    "status": "success", "apply_required": False, "restart_required": False,
+                    "recommended_apply_method": "none", "apply_plan": [], "warnings": [],
+                    "message": "Configuration unchanged.",
+                }
+            content = yaml.safe_dump(restored, sort_keys=False, allow_unicode=True)
+        return persist_config_content(content)
+
+
 @router.post("/yaml")
 async def update_yaml_config(update: ConfigUpdate):
     try:
-        # Persist via the shared helper (also used by the structured tools CRUD
-        # API). MED-E1 email validation now lives inside persist_config_content
-        # so every persistence path enforces it (not just this endpoint).
-        result = await asyncio.to_thread(persist_config_content, update.content)
+        if update.repair_revision is None:
+            result = await asyncio.to_thread(_save_editor_config, update.content)
+        else:
+            result = await asyncio.to_thread(_repair_editor_override, update.content, update.repair_revision)
         return await reconcile_apply_result_with_engine_state(result)
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except yaml.YAMLError as exc:
+        raise _yaml_input_error(exc) from None
+    except Exception:
+        logger.warning("Unable to save config YAML")
+        raise HTTPException(500, "Unable to save configuration") from None
+
 
 @router.get("/yaml")
 async def get_yaml_config():
-    print(f"Accessing config at {settings.CONFIG_PATH}")
     if not os.path.exists(settings.CONFIG_PATH):
-        print("Config file not found")
-        raise HTTPException(status_code=404, detail="Config file not found")
+        raise HTTPException(404, "Config file not found")
     try:
-        # Return the merged config (base + local overrides) so the editor
-        # always shows the effective configuration the engine will use.
-        config_content = _read_merged_config_content()
-        parsed = _safe_load_no_duplicates(config_content)  # Validate YAML and reject duplicate keys
-        safe_content = yaml.dump(
-            _redact_websocket_media_secrets(parsed or {}),
-            default_flow_style=False,
-            sort_keys=False,
-        )
-        return {"content": safe_content}
-    except yaml.YAMLError as e:
-        logger.info("YAML parse error while reading config YAML", exc_info=True)
-        # Extract detailed error information for user-friendly display
-        error_info = {
-            "type": "yaml_error",
-            "message": "Invalid YAML",
-            "line": None,
-            "column": None,
-            "context": None,
-            "snippet": None,
-        }
-        # Extract line/column from YAML error marks
-        if hasattr(e, 'problem_mark') and e.problem_mark:
-            mark = e.problem_mark
-            error_info["line"] = mark.line + 1  # Convert to 1-indexed
-            error_info["column"] = mark.column + 1
-        if hasattr(e, 'context_mark') and e.context_mark:
-            ctx_mark = e.context_mark
-            error_info["context"] = f"Line {ctx_mark.line + 1}, column {ctx_mark.column + 1}"
-        # Try to extract a snippet around the error line
-        if error_info["line"]:
-            try:
-                lines = config_content.splitlines()
-                line_num = error_info["line"] - 1  # 0-indexed
-                start = max(0, line_num - 2)
-                end = min(len(lines), line_num + 3)
-                snippet_lines = []
-                for i in range(start, end):
-                    prefix = ">>> " if i == line_num else "    "
-                    snippet_lines.append(f"{prefix}{i+1}: {lines[i]}")
-                error_info["snippet"] = "\n".join(snippet_lines)
-            except Exception:
-                pass
-        # Return content along with error so Raw YAML editor can still load it for fixing
-        return {
-            "content": config_content,
-            "yaml_error": error_info
-        }
-    except Exception as e:
-        logger.error("Unexpected error while reading config YAML", exc_info=True)
-        raise HTTPException(status_code=500, detail="Failed to read config YAML") from e
+        merged = _read_merged_config_dict()
+        content = yaml.safe_dump(public_config(merged, raw=True), sort_keys=False, allow_unicode=True)
+        return {"content": content}
+    except (HTTPException, ValueError, yaml.YAMLError) as exc:
+        with _CONFIG_UPDATE_LOCK:
+            repair = _override_repair_snapshot()
+        if repair:
+            raise HTTPException(400, repair[2]) from None
+        if isinstance(exc, HTTPException):
+            raise
+        raise _yaml_input_error(exc) from None
+    except Exception:
+        logger.warning("Unable to read config YAML")
+        raise HTTPException(500, "Failed to read config YAML") from None
+
+
+def _credential_env_references() -> set[str] | None:
+    try:
+        return _read_credential_env_references()
+    except (HTTPException, OSError, ValueError, yaml.YAMLError, sqlite3.Error, RecursionError):
+        # A damaged store can hide an arbitrarily named credential selector.
+        return None
+
+
+def _read_credential_env_references() -> set[str]:
+    """Include operator-named credential sources as well as conventional env names."""
+    document = _read_merged_config_dict()
+    references = {name for sources in credential_references(document).values()
+                  for kind, name in sources if kind == "env"}
+    pending = [document]
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if not isinstance(item, (dict, list)) or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, list):
+            pending.extend(item)
+            continue
+        for field, value in item.items():
+            if isinstance(field, str) and isinstance(value, str) and is_secret_key(field):
+                if field.endswith("_env"):
+                    references.add(value)
+                elif ref := _parse_api_key_reference(value):
+                    references.add(ref[0])
+            elif isinstance(value, (dict, list)):
+                pending.append(value)
+
+    # The optional VICIdial store owns operator-chosen password variable names.
+    # A read must never create or initialize a database on a fresh install.
+    db = Path(os.getenv("VICIDIAL_DB_PATH", "/app/data/operator/vicidial.db"))
+    if db.is_file():
+        from contextlib import closing
+        with closing(sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+            for (ref,) in conn.execute("SELECT password_env FROM vicidial_connections"):
+                references.add(ref.removeprefix("${").removesuffix("}").split(":", 1)[0])
+    return references
+
 
 @router.get("/env")
 async def get_env_config():
-    """
-    Read .env file and return parsed key-value pairs.
-    Uses dotenv_values for correct parsing of quoted/escaped values.
-    """
-    env_vars = {}
-    if os.path.exists(settings.ENV_PATH):
-        try:
-            # Use dotenv_values for proper parsing of quoted values
-            from dotenv import dotenv_values
-            env_vars = dotenv_values(settings.ENV_PATH)
-            # Convert to regular dict (dotenv_values returns OrderedDict)
-            # and filter out None values (unset keys)
-            env_vars = {k: v for k, v in env_vars.items() if v is not None}
-        except ImportError:
-            # Fallback to manual parsing if python-dotenv not available
-            with open(settings.ENV_PATH, 'r') as f:
-                for line in f:
-                    line = line.strip()
-                    if line and not line.startswith('#'):
-                        if '=' in line:
-                            key, value = line.split('=', 1)
-                            # Strip surrounding quotes if present
-                            value = value.strip()
-                            if (value.startswith('"') and value.endswith('"')) or \
-                               (value.startswith("'") and value.endswith("'")):
-                                value = value[1:-1]
-                            env_vars[key.strip()] = value
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=str(e))
-    return env_vars
+    from dotenv import dotenv_values
+
+    try:
+        # An alias in an ordinary setting may refer to a credential in .env or
+        # the process environment. Operators edit its literal source text.
+        values = dotenv_values(settings.ENV_PATH, interpolate=False)
+        return redact_mapping({k: v for k, v in values.items() if v is not None}, _credential_env_references())
+    except Exception:
+        raise HTTPException(500, "Unable to read environment settings")
+
 
 @router.post("/env")
-async def update_env(env_data: Dict[str, Optional[str]]):
-    """
-    Update .env file with provided key-value pairs.
-    
-    - Pass a string value to set/update a key
-    - Pass None or "__DELETE__" to remove a key entirely (line is removed, not commented)
-    - Values with spaces, #, quotes, $, etc. are automatically quoted
-    - Already-quoted values from UI are stored as-is (no double-quoting)
-    """
+async def update_env(env_data: Dict[str, Any]):
+    """Patch supplied settings. An echoed presence marker always preserves its credential."""
+    def save():
+        with _CONFIG_UPDATE_LOCK:
+            return _update_env_locked(env_data)
+    return await asyncio.to_thread(save)
+
+
+def _update_env_locked(env_data):
     try:
+        references = _credential_env_references()
+        # Index complete dotenv bindings, including exported and multiline
+        # assignments. Removing a credential must remove each complete binding.
+        from collections import defaultdict
+        from dotenv.parser import parse_stream
+
+        path = Path(settings.ENV_PATH)
+        original = path.read_text() if path.exists() else ""
+        lines = []
+        key_occurrences = defaultdict(list)
+        existing_values = {}
+        for binding in parse_stream(io.StringIO(original)):
+            if binding.key is not None:
+                key_occurrences[binding.key].append(len(lines))
+                existing_values[binding.key] = binding.value
+            lines.append(binding.original.string)
+
+        changes = {}
+        for key, value in env_data.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                raise HTTPException(400, "Invalid environment variable name")
+            private = is_secret_env_value(key, existing_values.get(key), references)
+            if isinstance(value, dict) and private:
+                if set(value) == {"set"} and type(value["set"]) is bool:
+                    continue
+            if value == "__DELETE__" and private:
+                raise HTTPException(400, "Use JSON null to delete a credential")
+            if value is not None and not isinstance(value, str):
+                raise HTTPException(400, "Expected a string, null, or a secret presence marker")
+            if value is not None and any(c in value for c in ("\n", "\r", "\0")):
+                raise HTTPException(400, f"Control characters not allowed in value: {key}")
+            changes[key] = value
+        env_data = changes
+
         redaction_mode = env_data.get("CALL_HISTORY_TOOL_REDACTION_MODE")
         if redaction_mode not in (None, "__DELETE__"):
             normalized_mode = str(redaction_mode).strip().lower()
@@ -1551,52 +2118,6 @@ async def update_env(env_data: Dict[str, Optional[str]]):
         except Exception:
             pass
 
-        # A12: Validate env data before writing
-        for key, value in env_data.items():
-            if not key or not key.strip():
-                raise HTTPException(status_code=400, detail="Empty key not allowed")
-            if value is not None and '\n' in str(value):
-                raise HTTPException(status_code=400, detail=f"Newlines not allowed in value: {key}")
-            if '\n' in key:
-                raise HTTPException(status_code=400, detail=f"Newlines not allowed in key: {key}")
-            if '=' in key:
-                raise HTTPException(status_code=400, detail=f"Key cannot contain '=': {key}")
-        
-        # Create backup before saving
-        if os.path.exists(settings.ENV_PATH):
-            import datetime
-            timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            backup_path = f"{settings.ENV_PATH}.bak.{timestamp}"
-            with open(settings.ENV_PATH, 'r') as src:
-                with open(backup_path, 'w') as dst:
-                    dst.write(src.read())
-            # A11: Rotate backups
-            _rotate_backups(settings.ENV_PATH)
-
-        # Read existing lines
-        lines = []
-        if os.path.exists(settings.ENV_PATH):
-            with open(settings.ENV_PATH, 'r') as f:
-                lines = f.readlines()
-
-        # Create a map of keys to ALL their line indices (handles duplicates)
-        # SECURITY: Track all occurrences so we can remove duplicates that might contain old secrets
-        from collections import defaultdict
-        key_occurrences = defaultdict(list)  # key -> [line_idx, line_idx, ...]
-        existing_values = {}  # key -> current value (for change detection)
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if stripped and not stripped.startswith('#'):
-                if '=' in stripped:
-                    key, raw_val = stripped.split('=', 1)
-                    key = key.strip()
-                    key_occurrences[key].append(i)
-                    # Parse existing value for change detection (strip quotes)
-                    val = raw_val.strip()
-                    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
-                        val = val[1:-1]
-                    existing_values[key] = val
-
         # Update existing keys or append new ones
         new_lines = lines.copy()
         
@@ -1617,7 +2138,8 @@ async def update_env(env_data: Dict[str, Optional[str]]):
             # Support deletion: None or special "__DELETE__" marker removes the key
             # SECURITY: Actually remove the line to avoid leaking old secrets
             if value is None or value == "__DELETE__":
-                keys_to_delete.add(key)
+                if key in key_occurrences:
+                    keys_to_delete.add(key)
                 continue
             
             str_value = str(value)
@@ -1628,8 +2150,9 @@ async def update_env(env_data: Dict[str, Optional[str]]):
             cmp_value = str_value
             if (cmp_value.startswith('"') and cmp_value.endswith('"')) or (cmp_value.startswith("'") and cmp_value.endswith("'")):
                 cmp_value = cmp_value[1:-1]
-            if existing_val != cmp_value:
-                keys_to_update.add(key)
+            if existing_val == cmp_value and len(key_occurrences[key]) == 1:
+                continue
+            keys_to_update.add(key)
             
             # Check if value is already properly quoted (from UI round-trip)
             # Don't double-quote values that are already quoted
@@ -1681,43 +2204,30 @@ async def update_env(env_data: Dict[str, Optional[str]]):
         # Filter out removed lines
         new_lines = [line for line in new_lines if line is not None]
 
-        # A8: Atomic write via temp file + rename (preserve permissions)
-        dir_path = os.path.dirname(settings.ENV_PATH)
-        # Get original file permissions if file exists
-        original_mode = None
-        if os.path.exists(settings.ENV_PATH):
-            original_mode = os.stat(settings.ENV_PATH).st_mode
-        
-        with tempfile.NamedTemporaryFile('w', dir=dir_path, delete=False, suffix='.tmp') as f:
-            f.writelines(new_lines)
-            temp_path = f.name
-        
-        # Restore original permissions before replace
-        if original_mode is not None:
-            os.chmod(temp_path, original_mode)
-        
-        os.replace(temp_path, settings.ENV_PATH)  # Atomic on POSIX
-        
-        changed_keys = sorted(set(keys_to_update) | set(keys_to_delete))
+        changed_keys = sorted(keys_to_update | keys_to_delete)
+        if changed_keys:
+            from datetime import datetime
+            from services.fs import atomic_write_text
 
-        impacts_ai_engine = any(_ai_engine_env_key(k) for k in changed_keys)
-        # A WebSocket credential may use an operator-selected env name rather
-        # than the default ASTERISK_* prefix. Its value still enters ai_engine
-        # through env_file and requires recreation, including on deletion.
-        try:
-            effective = _read_merged_config_dict()
-            ws_auth = ((effective.get("websocket_media") or {}).get("auth") or {})
-            ws_password_env = str(ws_auth.get("password_env") or "ASTERISK_MEDIA_WS_PASSWORD")
-            impacts_ai_engine = impacts_ai_engine or ws_password_env in changed_keys
-        except Exception:
-            logger.warning("Unable to resolve custom media credential reference for environment apply plan")
+            if path.exists():
+                # Backups contain credentials. Create them privately even when
+                # the operator's project directory or process umask is public.
+                with tempfile.NamedTemporaryFile(
+                    "w", dir=path.parent, prefix=f"{path.name}.bak.{datetime.now():%Y%m%d_%H%M%S}.",
+                    delete=False,
+                ) as backup:
+                    backup.write(original)
+                _rotate_backups(settings.ENV_PATH)
+            atomic_write_text(settings.ENV_PATH, "".join(new_lines))
+
+        impacts_ai_engine = any(references is None or k in references or _ai_engine_env_key(k) for k in changed_keys)
         impacts_local_ai = any(_local_ai_env_key(k) for k in changed_keys)
         impacts_admin_ui = any(_admin_ui_env_key(k) for k in changed_keys)
 
         # Only suggest restart for containers that are actually running.
         # This avoids confusing "Apply Changes" prompts for e.g. local_ai_server
         # when it is not deployed.
-        running = _running_container_names()
+        running = _running_container_names() if changed_keys else set()
 
         apply_plan = []
         # NOTE: For ai_engine/local_ai_server, env_file (.env) changes require a force-recreate.
@@ -1744,8 +2254,8 @@ async def update_env(env_data: Dict[str, Optional[str]]):
         }
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Unable to save environment settings")
 
 
 @router.get("/env/status")
@@ -1768,7 +2278,7 @@ async def get_env_status():
         import docker  # type: ignore
         client = docker.from_env()
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Docker unavailable for env status: {str(e)}")
+        raise HTTPException(status_code=500, detail="Docker unavailable for env status")
 
     def _container_env(name: str) -> Dict[str, str]:
         try:
@@ -1805,7 +2315,9 @@ async def get_env_status():
     local_env = _container_env("local_ai_server") if "local_ai_server" in running else {}
     admin_env = _container_env("admin_ui") if "admin_ui" in running else {}
 
-    drift_ai = _diff_keys(desired=env_map, actual=ai_env, key_pred=_ai_engine_env_key) if "ai_engine" in running else []
+    references = _credential_env_references()
+    monitored = env_map.keys() if references is None else references
+    drift_ai = _diff_keys(desired=env_map, actual=ai_env, key_pred=lambda key: key in monitored or _ai_engine_env_key(key)) if "ai_engine" in running else []
     drift_local = _diff_keys(desired=env_map, actual=local_env, key_pred=_local_ai_env_key) if "local_ai_server" in running else []
     drift_admin = _diff_keys(desired=env_map, actual=admin_env, key_pred=_admin_ui_env_key) if "admin_ui" in running else []
 
@@ -1855,6 +2367,26 @@ async def test_provider_connection(request: ProviderTestRequest):
         import httpx
         import os
         
+        marker_input = has_markers(request.config)
+        draft = {"providers": {request.name: request.config}}
+        if marker_input or credential_references(draft):
+            if not os.path.isfile(settings.CONFIG_PATH):
+                return {"success": False, "message": "Restore the saved configuration before verifying its credential sources."}
+            current = _read_merged_config_dict()
+            saved = (current.get("providers") or {}).get(request.name)
+            try:
+                resolved = restore_config(draft, current)["providers"][request.name]
+            except CredentialDestinationError as exc:
+                return {"success": False, "message": exc.public_message}
+            except ValueError:
+                return {"success": False, "message": "Reload the provider's saved configuration and retry."}
+            # Untrusted form changes may alter both the destination and the
+            # provider branch performing the probe. Bind stored inputs to the
+            # complete saved instance before sending its credential.
+            if marker_input and (not isinstance(saved, dict) or not _same(resolved, saved)):
+                return {"success": False, "message": "Save provider changes before testing with a stored credential."}
+            request = request.model_copy(update={"config": resolved})
+
         # Helper to read API keys from .env file
         def get_env_key(key_name: str) -> str:
             """Read API key from .env file"""
@@ -1977,14 +2509,18 @@ async def test_provider_connection(request: ProviderTestRequest):
                     a Docker bridge network hostname. Fall back to localhost for best compatibility.
                     """
                     try:
-                        if 'local_ai_server' in url:
-                            return url.replace('local_ai_server', '127.0.0.1')
-                    except Exception:
+                        parsed = urlsplit(url)
+                        if parsed.hostname == "local_ai_server":
+                            userinfo, separator, host_port = parsed.netloc.rpartition("@")
+                            _, colon, port = host_port.partition(":")
+                            authority = userinfo + separator + "127.0.0.1" + colon + port
+                            return parsed._replace(netloc=authority).geturl()
+                    except ValueError:
                         pass
                     return url
 
                 async def _try_connect(url: str):
-                    async with websockets.connect(url, open_timeout=5.0) as ws:
+                    async with websockets.connect(url, open_timeout=5.0, proxy=None) as ws:
                         if auth_token:
                             await ws.send(json.dumps({"type": "auth", "auth_token": auth_token}))
                             response = await asyncio.wait_for(ws.recv(), timeout=5.0)
@@ -2005,14 +2541,12 @@ async def test_provider_connection(request: ProviderTestRequest):
 
                 try:
                     data = await _try_connect(ws_url)
-                    effective_url = ws_url
                 except _LocalAIAuthenticationError:
                     raise
                 except Exception as e:
                     alt = _fallback_ws_url(ws_url)
                     if alt != ws_url:
                         data = await _try_connect(alt)
-                        effective_url = alt
                     else:
                         raise e
 
@@ -2021,15 +2555,6 @@ async def test_provider_connection(request: ProviderTestRequest):
                     stt_loaded = models.get("stt", {}).get("loaded", False)
                     llm_loaded = models.get("llm", {}).get("loaded", False)
                     tts_loaded = models.get("tts", {}).get("loaded", False)
-
-                    stt_backend = data.get("stt_backend", "unknown")
-                    tts_backend = data.get("tts_backend", "unknown")
-                    llm_model = models.get("llm", {}).get("path", "").split("/")[-1] if models.get("llm", {}).get("path") else "none"
-
-                    status_parts = []
-                    status_parts.append(f"STT: {stt_backend} ✓" if stt_loaded else "STT: not loaded")
-                    status_parts.append(f"LLM: {llm_model} ✓" if llm_loaded else "LLM: not loaded")
-                    status_parts.append(f"TTS: {tts_backend} ✓" if tts_loaded else "TTS: not loaded")
 
                     declared_capabilities = provider_config.get("capabilities") or []
                     if isinstance(declared_capabilities, str):
@@ -2051,14 +2576,18 @@ async def test_provider_connection(request: ProviderTestRequest):
                         loaded_by_capability[capability]
                         for capability in required_capabilities
                     )
+                    status_parts = [
+                        f"{name.upper()}: {'loaded' if loaded else 'not loaded'}"
+                        for name, loaded in loaded_by_capability.items()
+                    ]
                     return {
                         "success": provider_ready,
-                        "message": f"Local AI Server connected ({effective_url}). {' | '.join(status_parts)}",
+                        "message": f"Local AI Server connected. {' | '.join(status_parts)}",
                     }
                 return {"success": False, "message": "Local AI Server responded but status invalid"}
             except Exception as e:
-                logger.debug("Local AI Server validation failed", error=str(e), exc_info=True)
-                return {"success": False, "message": f"Cannot connect to Local AI Server at {ws_url} (see server logs)"}
+                logger.debug("Local AI Server validation failed")
+                return {"success": False, "message": "Cannot connect to Local AI Server. Check its URL and authentication settings."}
         
         # ============================================================
         # FISH AUDIO TTS - perform a minimal real synthesis. A key-only model
@@ -2177,7 +2706,8 @@ async def test_provider_connection(request: ProviderTestRequest):
                 return {"success": False, "message": "No Google API key configured (checked api_key_file/api_key_env and GOOGLE_API_KEY in .env)"}
             async with httpx.AsyncClient() as client:
                 response = await client.get(
-                    f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    headers={"x-goog-api-key": api_key},
                     timeout=10.0
                 )
                 if response.status_code == 200:
@@ -2193,14 +2723,14 @@ async def test_provider_connection(request: ProviderTestRequest):
             try:
                 import websockets
                 # Try connecting to the WebSocket
-                async with websockets.connect(ws_url, open_timeout=5.0) as ws:
+                async with websockets.connect(ws_url, open_timeout=5.0, proxy=None) as ws:
                     await ws.close()
                 return {"success": True, "message": "Local AI server is reachable via WebSocket"}
             except ImportError:
                  return {"success": False, "message": "websockets library not installed"}
             except Exception as e:
                 # If local-ai-server is on host network, ensure we use host.docker.internal or host networking properties
-                return {"success": False, "message": f"Cannot reach local AI server at {ws_url}. Error: {str(e)}"}
+                return {"success": False, "message": "Cannot reach local AI server. Check its URL."}
         
         # ============================================================
         # OLLAMA - Self-hosted LLM
@@ -2220,11 +2750,11 @@ async def test_provider_connection(request: ProviderTestRequest):
                         else:
                             return {"success": False, "message": f"Ollama returned status {response.status}"}
             except aiohttp.ClientConnectorError:
-                return {"success": False, "message": f"Cannot connect to Ollama at {base_url}. Ensure Ollama is running and accessible."}
+                return {"success": False, "message": "Cannot connect to Ollama. Ensure Ollama is running and accessible."}
             except asyncio.TimeoutError:
                 return {"success": False, "message": "Connection timeout - is Ollama running?"}
             except Exception as e:
-                return {"success": False, "message": f"Ollama connection failed: {str(e)}"}
+                return {"success": False, "message": "Ollama connection failed. Check the configured URL."}
                 
         elif 'model' in provider_config or 'stt_model' in provider_config or 'chat_model' in provider_config or 'tts_model' in provider_config:
             # Check if it's Deepgram or OpenAI standard
@@ -2289,7 +2819,7 @@ async def test_provider_connection(request: ProviderTestRequest):
             _azure_region_re = re.compile(r"^[a-z][a-z0-9-]{0,48}[a-z0-9]$")
             region = str(region).strip().lower()
             if not region or not _azure_region_re.match(region):
-                return {"success": False, "message": f"Invalid Azure region '{region}'. Expected lowercase alphanumeric (e.g. 'eastus')."}
+                return {"success": False, "message": "Invalid Azure region. Use a lowercase alphanumeric region such as eastus."}
             # Hit the token endpoint — a 200 or 400 response proves the key is recognized
             token_url = f"https://{region}.api.cognitive.microsoft.com/sts/v1.0/issueToken"
             try:
@@ -2315,15 +2845,74 @@ async def test_provider_connection(request: ProviderTestRequest):
     except httpx.TimeoutException:
         return {"success": False, "message": "Connection timeout"}
     except Exception as e:
-        return {"success": False, "message": f"Test failed: {str(e)}"}
+        return {"success": False, "message": "Provider test failed. Check the saved connection settings."}
 
-@router.get("/export")
-async def export_configuration(include_secrets: bool = False):
-    """Export configuration as a ZIP file"""
-    try:
-        import zipfile
-        import io
-        from datetime import datetime
+class BackupExportRequest(BaseModel):
+    password: SecretStr
+
+
+_AGENTS_EXPORT_TIMEOUT_SECONDS = 30
+
+
+@contextmanager
+def _snapshot_agents_for_export():
+    """Keep the private standalone snapshot alive only while the archive reads it."""
+    with ExitStack() as resources:
+        try:
+            path = os.getenv("AGENTS_DB_PATH", "/app/data/operator/agents.db")
+            try:
+                mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                try:
+                    os.lstat(path)
+                except FileNotFoundError:
+                    mode = None
+                else:
+                    raise RuntimeError("Agents database target is unavailable") from None
+            name = None
+            if mode is not None:
+                if not stat.S_ISREG(mode):
+                    raise RuntimeError("Agents database is not a regular file")
+                deadline = time.monotonic() + _AGENTS_EXPORT_TIMEOUT_SECONDS
+
+                def progress(*_):
+                    if time.monotonic() > deadline:
+                        raise TimeoutError("Agents snapshot exceeded its backup deadline")
+
+                uri = Path(path).resolve().as_uri() + "?mode=ro"
+                source = resources.enter_context(closing(sqlite3.connect(uri, uri=True, timeout=5)))
+                directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="ava-agents-export-"))
+                with tempfile.NamedTemporaryFile(dir=directory, suffix=".db", delete=False) as temporary:
+                    name = temporary.name
+                with closing(sqlite3.connect(name)) as target:
+                    source.backup(target, pages=128, progress=progress, sleep=0.01)
+                    if target.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                        raise RuntimeError("Agents snapshot integrity check failed")
+                    target.execute("SELECT 1 FROM agents LIMIT 1")
+                    target.execute("PRAGMA journal_mode=DELETE")
+        except Exception:
+            logger.warning("config_export failed stage=agents_snapshot")
+            raise HTTPException(
+                503,
+                detail={"code": "agents_snapshot_failed", "message": "The Agents database could not be backed up. Check database access and integrity, then retry. No backup was created."},
+                headers={"Cache-Control": "no-store", "X-AVA-Agents-Snapshot": "failed"},
+            ) from None
+        yield name
+
+
+@router.get("/export", include_in_schema=False)
+async def retired_export():
+    # The frontend SPA otherwise intercepts unmatched GETs with a 404.
+    raise HTTPException(405, "Use POST to export a backup.", headers={"Allow": "POST"})
+
+
+def _build_configuration_export(include_secrets: bool) -> tuple[io.BytesIO, str, str]:
+    import zipfile
+    from datetime import datetime
+
+    with _snapshot_agents_for_export() as agents_snapshot:
+        agents_status = "included" if agents_snapshot is not None else "absent"
+        timestamp = datetime.utcnow().isoformat() + "Z"
 
         # Create ZIP in memory
         zip_buffer = io.BytesIO()
@@ -2340,73 +2929,76 @@ async def export_configuration(include_secrets: bool = False):
             if env_actually_included:
                 zip_file.write(settings.ENV_PATH, '.env')
 
-            # agents.db snapshot (operator agents config) — via sqlite online backup.
-            # Failure is non-fatal: the YAML files are the primary export; the snapshot
-            # is a convenience. Any open/backup error logs a warning and the export
-            # continues without the snapshot.
-            import sqlite3
-            agents_db = os.environ.get("AGENTS_DB_PATH", "/app/data/operator/agents.db")
-            agents_db_included = False
-            if os.path.exists(agents_db):
-                try:
-                    tmp_name = None
-                    src = sqlite3.connect(f"file:{agents_db}?mode=ro", uri=True)
-                    try:
-                        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
-                            tmp_name = tf.name
-                        disk = sqlite3.connect(tmp_name)
-                        try:
-                            src.backup(disk)
-                        finally:
-                            disk.close()
-                        zip_file.write(tmp_name, "operator/agents.db")
-                        agents_db_included = True
-                    finally:
-                        src.close()
-                        if tmp_name:
-                            try:
-                                os.unlink(tmp_name)
-                            except OSError:
-                                pass
-                except Exception as e:
-                    logger.warning("agents.db snapshot failed — excluded from export: %s", e)
+            if agents_snapshot is not None:
+                zip_file.write(agents_snapshot, "operator/agents.db")
 
             # README explaining what is (and is not) included — three distinct cases:
             # (1) secrets requested and .env present  (2) requested but no .env on disk
             # (3) not requested (default).
             if env_actually_included:
-                env_line = "Included: ai-agent.yaml, ai-agent.local.yaml, .env (REQUESTED — CONTAINS API KEYS/SECRETS)\n"
+                env_line = ".env REQUESTED — CONTAINS API KEYS/SECRETS\n"
             elif include_secrets:
-                env_line = ("Included: ai-agent.yaml, ai-agent.local.yaml\n"
-                            "Note: .env was requested (include_secrets=true) but no .env file was found on disk.\n")
+                env_line = "Note: .env was requested (include_secrets=true) but no .env file was found on disk.\n"
             else:
-                env_line = ("Included: ai-agent.yaml, ai-agent.local.yaml\n"
-                            "Excluded by default: .env (pass include_secrets=true to include — the file contains credentials)\n")
+                env_line = "Excluded by default: .env (pass include_secrets=true to include — the file contains credentials)\n"
+            agents_line = (
+                "Agents snapshot: included — operator/agents.db contains your agent configurations including prompts.\n"
+                if agents_snapshot is not None else
+                "Agents snapshot: absent — no Agents database was found at the configured location. Agent configurations are not included; verify the configured database path before relying on this export.\n"
+            )
             readme = (
                 "AVA configuration export\n"
-                f"Created: {datetime.utcnow().isoformat()}Z\n\n"
+                f"Created: {timestamp}\n\n"
+                + "Included: " + ", ".join(zip_file.namelist()) + "\n"
                 + env_line
-                + ("operator/agents.db contains your agent configurations including prompts.\n" if agents_db_included else "")
+                + agents_line
             )
             zip_file.writestr("EXPORT_README.txt", readme)
 
             # Add timestamp file
-            timestamp = datetime.now().isoformat()
             zip_file.writestr('backup_info.txt',
                               f'Backup created: {timestamp}\n'
-                              'operator/agents.db contains your agent configurations including prompts.\n')
+                              + agents_line)
+            manifest = {
+                "format_version": 1,
+                "scope": "configuration",
+                "created_at": timestamp,
+                "files": zip_file.namelist() + ["export_manifest.json"],
+                "agents": {"status": agents_status, "archive_path": "operator/agents.db" if agents_snapshot is not None else None},
+                "env": {"requested": include_secrets, "included": env_actually_included},
+            }
+            zip_file.writestr("export_manifest.json", json.dumps(manifest, indent=2))
         
         zip_buffer.seek(0)
-        
-        # Return as downloadable file
+    return zip_buffer, agents_status, f"config-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
+
+
+@router.post("/export")
+async def export_configuration(
+    payload: BackupExportRequest,
+    request: Request,
+    include_secrets: bool = False,
+    current_user: auth.UserInDB = Depends(auth.get_current_user),
+):
+    """Reauthenticate the signed-in operator before reading any backup contents."""
+    await auth.verify_export_password(request, current_user, payload.password.get_secret_value())
+    try:
+        zip_buffer, agents_status, filename = await asyncio.to_thread(_build_configuration_export, include_secrets)
         from fastapi.responses import StreamingResponse
+        actor = current_user.username.replace("\\", "\\\\").replace("\r", "\\r").replace("\n", "\\n")
+        actor = "".join(char if char.isprintable() else ascii(char)[1:-1] for char in actor)
+        logger.info("config_export actor=%s", actor)
         return StreamingResponse(
             zip_buffer, 
             media_type="application/zip",
-            headers={"Content-Disposition": f"attachment; filename=config-backup-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"}
+            headers={"Cache-Control": "no-store", "X-AVA-Agents-Snapshot": agents_status,
+                     "Content-Disposition": f"attachment; filename={filename}"}
         )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except HTTPException:
+        raise
+    except Exception:
+        logger.warning("config_export failed stage=archive")
+        raise HTTPException(status_code=500, detail="Configuration export failed. Check server file access and retry. No backup was created.", headers={"Cache-Control": "no-store"}) from None
 
 
 @router.post("/env/smtp/test")
@@ -2435,11 +3027,14 @@ async def test_smtp_settings(req: SmtpTestRequest):
     if tls_mode not in {"starttls", "smtps", "none"}:
         raise HTTPException(status_code=400, detail="SMTP_TLS_MODE must be starttls, smtps, or none")
 
-    port_raw = str((req.smtp_port if req.smtp_port is not None else (env_map or {}).get("SMTP_PORT")) or "").strip()
-    try:
-        port = int(port_raw) if port_raw else (465 if tls_mode == "smtps" else 587)
-    except Exception:
-        raise HTTPException(status_code=400, detail="SMTP_PORT must be an integer")
+    def smtp_port(value, mode):
+        raw = str(value if value is not None else "").strip()
+        try:
+            return int(raw) if raw else (465 if mode == "smtps" else 587)
+        except ValueError:
+            raise HTTPException(400, "SMTP_PORT must be an integer") from None
+
+    port = smtp_port(req.smtp_port if req.smtp_port is not None else env_map.get("SMTP_PORT"), tls_mode)
 
     username = str((req.smtp_username if req.smtp_username is not None else (env_map or {}).get("SMTP_USERNAME")) or "").strip() or None
     password = str((req.smtp_password if req.smtp_password is not None else (env_map or {}).get("SMTP_PASSWORD")) or "").strip() or None
@@ -2455,6 +3050,16 @@ async def test_smtp_settings(req: SmtpTestRequest):
         tls_verify = tls_verify_raw
     else:
         tls_verify = str(tls_verify_raw or "true").strip().lower() in {"1", "true", "yes", "on"}
+    if req.smtp_password is None and password:
+        saved_mode = (env_map.get("SMTP_TLS_MODE") or "starttls").strip().lower()
+        saved_port = smtp_port(env_map.get("SMTP_PORT"), saved_mode)
+        saved_verify = (env_map.get("SMTP_TLS_VERIFY") or "true").strip().lower() in {"1", "true", "yes", "on"}
+        if (
+            host != (env_map.get("SMTP_HOST") or "").strip()
+            or port != saved_port or tls_mode != saved_mode or tls_verify != saved_verify
+            or username != ((env_map.get("SMTP_USERNAME") or "").strip() or None)
+        ):
+            raise HTTPException(400, "Enter the SMTP password for the changed connection settings.")
     context = ssl.create_default_context()
     if not tls_verify:
         context.check_hostname = False
@@ -2505,9 +3110,8 @@ async def test_smtp_settings(req: SmtpTestRequest):
             "tls_mode": tls_mode,
             "tls_verify": tls_verify,
         }
-    except Exception as e:
-        # Do not echo secrets; only return the error string.
-        raise HTTPException(status_code=500, detail=f"SMTP test failed: {str(e)}")
+    except Exception:
+        raise HTTPException(status_code=500, detail="SMTP test failed. Check connectivity and authentication settings.")
 
 @router.get("/export-logs")
 async def export_logs():
@@ -2636,81 +3240,31 @@ def _update_yaml_provider_field_locked(
 @router.get("/options/{provider_type}")
 
 async def get_provider_options(provider_type: str):
-    """Get available options (models, voices) for a specific provider."""
-    
-    # Common catalogs.
-    # Aligned with the DeepgramProviderForm.tsx STT-model dropdown and the
-    # docs/Provider-Deepgram-Setup.md model table. v6.5.0+ ships nova-3 as the
-    # default (preserves pre-fix runtime hardcoded behavior) and exposes Flux
-    # for conversational voice-agent workloads. Flux models are flagged so
-    # frontend consumers can render the EOT VAD note where appropriate.
-    DEEPGRAM_MODELS = [
-        {"id": "flux-general-en", "name": "Flux General — English (recommended for voice agents)", "cost": "Low", "latency": "Ultra Low", "flux": True},
-        {"id": "flux-general-multi", "name": "Flux General — Multilingual", "cost": "Low", "latency": "Ultra Low", "flux": True},
-        {"id": "nova-3", "name": "Nova 3 (General, default)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-3-medical", "name": "Nova 3 (Medical)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-2", "name": "Nova 2 (General)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-2-phonecall", "name": "Nova 2 (Phonecall)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-2-medical", "name": "Nova 2 (Medical)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-2-meeting", "name": "Nova 2 (Meeting)", "cost": "Low", "latency": "Ultra Low"},
-        {"id": "nova-2-general", "name": "Nova 2 (General Legacy)", "cost": "Low", "latency": "Ultra Low"},
-    ]
-    
-    OPENAI_LLM_MODELS = [
-        {"id": "gpt-4o", "name": "GPT-4o (Omni)", "description": "Most capable"},
-        {"id": "gpt-4o-mini", "name": "GPT-4o Mini", "description": "Fast & Cheap"},
-        {"id": "gpt-4-turbo", "name": "GPT-4 Turbo", "description": "High intelligence"},
-        {"id": "gpt-3.5-turbo", "name": "GPT-3.5 Turbo", "description": "Legacy fast"},
-    ]
-    
-    OPENAI_STT_MODELS = [
-        {"id": "whisper-1", "name": "Whisper V1"}
-    ]
-    
-    GOOGLE_MODELS = [
-        {"id": "gemini-1.5-flash", "name": "Gemini 1.5 Flash (Fastest)"},
-        {"id": "gemini-1.5-pro", "name": "Gemini 1.5 Pro (Best Quality)"},
-    ]
-
-    GOOGLE_VOICES = [
-        {"id": "en-US-Standard-A", "name": "US Female Standard"},
-        {"id": "en-US-Standard-B", "name": "US Male Standard"},
-        {"id": "en-US-Neural2-A", "name": "US Female Neural"},
-        {"id": "en-US-Neural2-C", "name": "US Male Neural"},
-        {"id": "en-US-Studio-O", "name": "US Female Studio"},
-        {"id": "en-US-Studio-Q", "name": "US Male Studio"},
-    ]
-
-    # Return options based on provider
-    if provider_type == "deepgram":
-        return {"models": DEEPGRAM_MODELS}
-        
-    elif provider_type == "openai":
-        return {
-            "stt_models": OPENAI_STT_MODELS,
-            "llm_models": OPENAI_LLM_MODELS,
-            "tts_models": [{"id": "tts-1", "name": "TTS-1"}, {"id": "tts-1-hd", "name": "TTS-1 HD"}]
-        }
-        
-    elif provider_type == "google":
-        return {
-            "models": GOOGLE_MODELS,
-            "voices": GOOGLE_VOICES
-        }
-        
-    elif provider_type == "elevenlabs":
-        return {
-            "models": [
-                {"id": "eleven_turbo_v2_5", "name": "Turbo v2.5"},
-                {"id": "eleven_multilingual_v2", "name": "Multilingual v2"},
-                {"id": "eleven_monolingual_v1", "name": "Monolingual v1"}
-            ]
-        }
-        
-    elif provider_type == "local":
+    """Return the same verified catalog consumed by runtime and provider forms."""
+    catalog = provider_catalog()
+    provider = catalog["providers"].get(provider_type)
+    if provider is None:
+        return {"error": "Unknown provider type"}
+    if provider_type == "local":
         return {"message": "Use /api/local-ai/models for dynamic local models"}
-        
-    return {"error": "Unknown provider type"}
+    def options(items):
+        return [{**item, "name": item.get("label", item["id"])} for item in items]
+    models = provider.get("models", {})
+    voices = provider.get("voices", {})
+    result = {
+        "defaults": provider.get("defaults", {}),
+        "verified_at": catalog["verified_at"],
+        "model_options": {role: options(items) for role, items in models.items()},
+    }
+    if provider_type == "openai":
+        result.update({f"{role}_models": options(models.get(role, [])) for role in ("stt", "llm", "tts")})
+    else:
+        roles = ("stt", "flux_stt") if provider_type == "deepgram" else tuple(models)
+        result["models"] = options([item for role in roles for item in models.get(role, [])])
+    if voices:
+        result["voices"] = options([item for items in voices.values() for item in items])
+    return result
+
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2719,7 +3273,6 @@ async def get_provider_options(provider_type: str):
 
 # Store in project secrets dir - Admin UI has write access, ai_engine mounts it
 VERTEX_CREDENTIALS_PATH = "/app/project/secrets/gcp-service-account.json"
-PROVIDER_SECRETS_ROOT = "/app/project/secrets/providers"
 
 
 def _provider_instances_module():
@@ -2920,11 +3473,11 @@ def _update_provider_credentials_field(provider_key: str, field: str, value: Opt
     _save_merged_config(merged)
 
 
-def _migrate_inline_provider_secrets(config_data: Dict[str, Any]) -> bool:
-    """Move inline Admin UI secrets into provider-scoped secret files."""
+def _migrate_inline_provider_secrets(config_data: Dict[str, Any]) -> list[tuple[str, str, bytes]]:
+    """Plan provider secret writes so validation can finish before files change."""
     helpers = _provider_instances_module()
     providers = config_data.get("providers") if isinstance(config_data.get("providers"), dict) else {}
-    changed = False
+    writes = []
     for provider_key, provider_cfg in providers.items():
         if not isinstance(provider_cfg, dict):
             continue
@@ -2945,11 +3498,10 @@ def _migrate_inline_provider_secrets(config_data: Dict[str, Any]) -> bool:
             if not _credential_allowed_for_kind(kind, credential_name):
                 continue
             path = _provider_secret_path(str(provider_key), credential_name)
-            _write_provider_secret(str(provider_key), credential_name, value.strip().encode("utf-8"))
+            writes.append((str(provider_key), credential_name, value.strip().encode("utf-8")))
             provider_cfg[file_field] = path
             provider_cfg.pop(inline_field, None)
-            changed = True
-    return changed
+    return writes
 
 
 def _credential_metadata(provider_key: str, credential_name: str) -> Dict[str, Any]:
@@ -3042,6 +3594,15 @@ def _configured_file_metadata(path: str, credential_name: str) -> Dict[str, Any]
 
 def _provider_legacy_api_key_env_names(provider_key: str, kind: str) -> tuple[str, ...]:
     """Return the legacy env fallbacks used by each provider runtime."""
+    if provider_key.endswith(("_stt", "_tts")):
+        speech_env = {
+            "openai": "OPENAI_API_KEY", "google": "GOOGLE_API_KEY",
+            "deepgram": "DEEPGRAM_API_KEY", "groq": "GROQ_API_KEY",
+            "azure": "AZURE_SPEECH_KEY", "cambai": "CAMB_API_KEY",
+            "elevenlabs": "ELEVENLABS_API_KEY", "fishaudio": "FISH_AUDIO_API_KEY",
+        }.get(kind)
+        if speech_env:
+            return (speech_env,)
     full_agent = {
         "openai_realtime": ("OPENAI_API_KEY",),
         "deepgram": ("DEEPGRAM_API_KEY",),
@@ -3309,6 +3870,268 @@ async def get_llm_provider_options():
     }
 
 
+# Default labels for the pipeline TTS components the engine can build.
+_TTS_OPTION_LABELS = {
+    "google_tts": "Google Cloud Text-to-Speech",
+    "deepgram_tts": "Deepgram Aura",
+    "openai_tts": "OpenAI TTS",
+    "elevenlabs_tts": "ElevenLabs",
+    "groq_tts": "Groq TTS",
+    "azure_tts": "Azure Speech",
+    "cambai_tts": "CAMB AI",
+    "fishaudio_tts": "Fish Audio",
+}
+
+_TTS_ENV_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-[^}]*)?\}")
+
+
+def _tts_provider_block(providers: Dict[str, Any], name: str) -> Optional[Dict[str, Any]]:
+    block = providers.get(name)
+    return block if isinstance(block, dict) and block else None
+
+
+def _is_tts_component_key(name: Any) -> bool:
+    parts = str(name).rsplit("_", 1)
+    return len(parts) == 2 and parts[1] == "tts"
+
+
+def _tts_secret_configured(
+    provider_cfg: Dict[str, Any],
+    *,
+    env_names: tuple[str, ...],
+    inline: bool,
+    file_fields: bool,
+) -> bool:
+    """Report whether the engine would find a key, without returning it.
+
+    ``inline=False`` is for providers whose inline YAML ``api_key`` the engine
+    replaces with the environment variable at load time
+    (``inject_provider_api_keys``). ``file_fields=False`` is for adapters that
+    never read ``api_key_file`` / ``api_key_env``.
+    """
+    candidate: Dict[str, Any] = {}
+    if file_fields:
+        for field in ("api_key_file", "api_key_env"):
+            value = str(provider_cfg.get(field) or "").strip()
+            if value:
+                candidate[field] = value
+    if inline:
+        raw = str(provider_cfg.get("api_key") or "").strip()
+        env_ref = _TTS_ENV_REFERENCE.fullmatch(raw)
+        if env_ref:
+            candidate.setdefault("api_key_env", env_ref.group(1))
+        elif raw:
+            candidate["api_key"] = raw
+    resolved = str(
+        _provider_instances_module()["resolve_secret_value"](
+            candidate,
+            file_field="api_key_file",
+            env_field="api_key_env",
+            inline_field="api_key",
+            legacy_env_names=env_names,
+        )
+        or ""
+    ).strip()
+    return bool(resolved) and resolved.lower() != "not-needed"
+
+
+def _google_service_account_file_present() -> bool:
+    """Google pipeline adapters read only GOOGLE_APPLICATION_CREDENTIALS.
+
+    The engine points that variable at the shared service-account file when
+    the file exists and drops a stale path, so the file has to exist to count.
+    ``providers.google.credentials_path`` is never read by these adapters.
+    """
+    env_path = str(os.getenv("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()
+    if env_path and os.path.isfile(env_path):
+        return True
+    return os.path.isfile(VERTEX_CREDENTIALS_PATH)
+
+
+def _tts_component_disabled(providers: Dict[str, Any], component_key: str) -> bool:
+    """Mirror ``PipelineOrchestrator._provider_explicitly_disabled``.
+
+    The engine checks a block named after the component key, then the
+    provider prefix (``google_tts`` -> ``google``), and the first block found
+    decides.
+    """
+    parts = component_key.rsplit("_", 1)
+    prefix = parts[0] if len(parts) == 2 else None
+    for key in (component_key, prefix):
+        if not key or key not in providers:
+            continue
+        block = providers.get(key)
+        if isinstance(block, dict):
+            return block.get("enabled") is False
+    return False
+
+
+@router.get("/providers/tts-options")
+async def get_tts_provider_options():
+    return await asyncio.to_thread(_build_tts_provider_options)
+
+
+def _build_tts_provider_options() -> list[Dict[str, Any]]:
+    """Return a secret-safe catalog for the attended-transfer announcement voice.
+
+    Lists the pipeline TTS components the engine registers from configured
+    provider blocks, in its registration order so a later registration of the
+    same key wins (``PipelineOrchestrator._register_builtin_factories``).
+    ``local_tts`` is omitted: leaving ``tts_provider`` unset already uses
+    Local AI Server. Readiness counts only credentials the engine reads.
+
+    Deliberately stricter than the engine in a few places, so it under-reports
+    on purpose: Deepgram without a key, CAMB, and the non-canonical ElevenLabs
+    blocks are reported not ready even where the engine might still build them.
+    """
+    merged = _read_merged_config_dict()
+    providers = merged.get("providers") if isinstance(merged.get("providers"), dict) else {}
+    # component key -> (provider block, credential configured, voice configured)
+    entries: Dict[str, tuple[Dict[str, Any], bool, bool]] = {}
+
+    deepgram = _tts_provider_block(providers, "deepgram")
+    if deepgram:
+        entries["deepgram_tts"] = (
+            deepgram,
+            _tts_secret_configured(
+                deepgram, env_names=("DEEPGRAM_API_KEY",), inline=False, file_fields=False
+            ),
+            True,
+        )
+
+    openai_base = _tts_provider_block(providers, "openai")
+    openai_tts = _tts_provider_block(providers, "openai_tts")
+    openai_block = openai_tts or openai_base
+    if openai_block:
+        openai_cfg: Dict[str, Any] = {}
+        if openai_tts and openai_base and openai_base.get("enabled", True):
+            openai_cfg.update(openai_base)
+        openai_cfg.update(openai_block)
+        entries["openai_tts"] = (
+            openai_block,
+            _tts_secret_configured(
+                openai_cfg, env_names=("OPENAI_API_KEY",), inline=False, file_fields=True
+            ),
+            True,
+        )
+
+    google = _tts_provider_block(providers, "google")
+    if google:
+        entries["google_tts"] = (
+            google,
+            _tts_secret_configured(
+                google, env_names=("GOOGLE_API_KEY",), inline=True, file_fields=True
+            )
+            or _google_service_account_file_present(),
+            True,
+        )
+
+    groq = _tts_provider_block(providers, "groq_tts")
+    if not groq:
+        for name, cfg in providers.items():
+            if (
+                isinstance(cfg, dict)
+                and _is_tts_component_key(name)
+                and str(cfg.get("type", "")).lower() == "groq"
+            ):
+                groq = cfg
+                break
+    if groq:
+        entries["groq_tts"] = (
+            groq,
+            _tts_secret_configured(
+                groq, env_names=("GROQ_API_KEY",), inline=False, file_fields=False
+            ),
+            True,
+        )
+
+    elevenlabs = _tts_provider_block(providers, "elevenlabs")
+    if not elevenlabs:
+        for name, cfg in providers.items():
+            if not isinstance(cfg, dict):
+                continue
+            cfg_type = str(cfg.get("type", "")).lower()
+            if cfg_type in ("elevenlabs_agent", "full"):
+                continue
+            caps = cfg.get("capabilities", [])
+            if isinstance(caps, list) and "stt" in caps and "llm" in caps and "tts" in caps:
+                continue
+            if str(name).lower().startswith("elevenlabs_") or cfg_type == "elevenlabs":
+                elevenlabs = cfg or None
+                break
+    if elevenlabs:
+        entries["elevenlabs_tts"] = (
+            elevenlabs,
+            _tts_secret_configured(
+                elevenlabs, env_names=("ELEVENLABS_API_KEY",), inline=False, file_fields=False
+            ),
+            True,
+        )
+
+    cambai = _tts_provider_block(providers, "cambai") or _tts_provider_block(providers, "cambai_tts")
+    if cambai:
+        entries["cambai_tts"] = (
+            cambai,
+            _tts_secret_configured(
+                cambai, env_names=("CAMB_API_KEY",), inline=True, file_fields=False
+            ),
+            True,
+        )
+
+    fish_blocks: Dict[str, Dict[str, Any]] = {}
+    for name, cfg in providers.items():
+        if not isinstance(cfg, dict):
+            continue
+        key = str(name)
+        if key in {"fishaudio", "fishaudio_tts"} or (
+            _is_tts_component_key(key) and str(cfg.get("type") or "").strip().lower() == "fishaudio"
+        ):
+            fish_blocks["fishaudio_tts" if key == "fishaudio" else key] = cfg
+    for component_key, cfg in fish_blocks.items():
+        entries[component_key] = (
+            cfg,
+            _tts_secret_configured(
+                cfg, env_names=("FISH_AUDIO_API_KEY",), inline=True, file_fields=True
+            ),
+            bool(str(cfg.get("reference_id") or "").strip()),
+        )
+
+    azure = _tts_provider_block(providers, "azure_tts")
+    if azure:
+        entries["azure_tts"] = (
+            azure,
+            _tts_secret_configured(
+                azure, env_names=("AZURE_SPEECH_KEY",), inline=False, file_fields=False
+            ),
+            True,
+        )
+
+    options: list[Dict[str, Any]] = []
+    for component_key, (cfg, credential_configured, voice_configured) in entries.items():
+        if cfg.get("enabled") is False or _tts_component_disabled(providers, component_key):
+            reason = "disabled"
+        elif not credential_configured:
+            reason = "credential_missing"
+        elif not voice_configured:
+            reason = "voice_missing"
+        else:
+            reason = ""
+        option: Dict[str, Any] = {
+            "key": component_key,
+            "label": str(
+                cfg.get("display_name")
+                or _TTS_OPTION_LABELS.get(component_key)
+                or cfg.get("name")
+                or component_key
+            ),
+            "ready": not reason,
+        }
+        if reason:
+            option["reason"] = reason
+        options.append(option)
+    return sorted(options, key=lambda item: item["label"].lower())
+
+
 @router.get("/providers/{provider_key}/credentials")
 async def get_provider_credentials_status(provider_key: str):
     merged, provider_cfg, kind = _get_provider_block(provider_key)
@@ -3558,7 +4381,7 @@ async def verify_provider_credentials(provider_key: str):
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    params={"key": api_key},
+                    headers={"x-goog-api-key": api_key},
                 )
             if resp.status_code >= 400:
                 raise HTTPException(status_code=400, detail="Google API key verification failed")
@@ -3590,9 +4413,13 @@ async def verify_provider_credentials(provider_key: str):
         if kind == "fishaudio":
             if not api_key:
                 raise HTTPException(status_code=400, detail="Fish Audio API key is not configured")
-            model_url = fish_audio_verification_url(
-                str(provider_cfg.get("base_url") or "https://api.fish.audio/v1")
-            )
+            try:
+                model_url = fish_audio_verification_url(
+                    str(provider_cfg.get("base_url") or "https://api.fish.audio/v1")
+                )
+            except RuntimeError as exc:
+                # This validator returns fixed messages with the supported endpoints.
+                raise HTTPException(400, detail=str(exc)) from exc
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
                     model_url,
@@ -3608,7 +4435,7 @@ async def verify_provider_credentials(provider_key: str):
             async with httpx.AsyncClient(timeout=10.0) as client:
                 resp = await client.get(
                     "https://generativelanguage.googleapis.com/v1beta/models",
-                    params={"key": api_key},
+                    headers={"x-goog-api-key": api_key},
                 )
             if resp.status_code >= 400:
                 raise HTTPException(status_code=400, detail="Google API key verification failed")
@@ -3616,8 +4443,8 @@ async def verify_provider_credentials(provider_key: str):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error(f"Error verifying provider credentials: {exc}")
-        raise HTTPException(status_code=400, detail=f"Verification failed: {exc}")
+        logger.warning("Provider credential verification failed")
+        raise HTTPException(status_code=400, detail="Provider credential verification failed.") from exc
     raise HTTPException(status_code=400, detail=f"Unsupported provider type '{kind}'")
 VERTEX_REGIONS = [
     {"value": "us", "label": "US (multi-region)"},
@@ -3639,6 +4466,7 @@ VERTEX_REGIONS = [
     {"value": "europe-west8", "label": "Europe West (Milan)"},
     {"value": "asia-east1", "label": "Asia East (Taiwan)"},
     {"value": "asia-northeast1", "label": "Asia Northeast (Tokyo)"},
+    {"value": "asia-south1", "label": "Asia South (Mumbai)"},
     {"value": "asia-southeast1", "label": "Asia Southeast (Singapore)"},
     {"value": "australia-southeast1", "label": "Australia (Sydney)"},
 ]
@@ -4496,35 +5324,40 @@ def _discover_accessible_calendars(creds_path: str) -> dict:
                 "error_message": "credentials_path could not be resolved."}
     try:
         _assert_creds_path_in_allowed_dir(norm_creds, creds_path)
-    except HTTPException as e:
-        return {"ok": False, "error_code": e.detail.get("error_code", "credentials_path_disallowed"),
-                "error_message": e.detail.get("message", str(e))}
+    except HTTPException:
+        return {"ok": False, "error_code": "credentials_path_disallowed",
+                "error_message": "The calendar credential path is outside the allowed directory."}
 
     try:
         creds = service_account.Credentials.from_service_account_file(
             norm_creds,
             scopes=["https://www.googleapis.com/auth/calendar"],
         )
-    except Exception as e:
-        return {"ok": False, "error_code": "invalid_credentials", "error_message": str(e)}
+    except Exception as exc:
+        logger.warning("Google Calendar discovery failed (%s, %s)", "invalid_credentials", type(exc).__name__)
+        return {"ok": False, "error_code": "invalid_credentials", "error_message": "The calendar credential file could not be parsed."}
 
     try:
         creds.refresh(Request())
-    except Exception as e:
-        return {"ok": False, "error_code": "auth_failed", "error_message": str(e)}
+    except Exception as exc:
+        logger.warning("Google Calendar discovery failed (%s, %s)", "auth_failed", type(exc).__name__)
+        return {"ok": False, "error_code": "auth_failed", "error_message": "Google Calendar could not authenticate the service account."}
 
     try:
         service = build("calendar", "v3", credentials=creds, cache_discovery=False)
         result = service.calendarList().list(maxResults=250).execute()
     except HttpError as e:
         status = getattr(getattr(e, "resp", None), "status", None)
+        status = status if type(status) is int and 100 <= status <= 599 else None
+        logger.warning("Google Calendar list request failed (HTTP %s)", status)
         return {
             "ok": False,
             "error_code": f"calendar_list_http_{status or 'unknown'}",
-            "error_message": str(e),
+            "error_message": "Google Calendar refused the calendar list request.",
         }
-    except Exception as e:
-        return {"ok": False, "error_code": "unknown", "error_message": str(e)}
+    except Exception as exc:
+        logger.warning("Google Calendar discovery failed (%s, %s)", "unknown", type(exc).__name__)
+        return {"ok": False, "error_code": "unknown", "error_message": "Google Calendar discovery failed."}
 
     calendars = []
     for c in result.get("items", []) or []:
@@ -4899,6 +5732,7 @@ class _MicrosoftVerifyRequest(BaseModel):
     calendar_id: Optional[str] = None
     timezone: Optional[str] = None
     account_key: str = "default"
+    teams_enabled: Optional[StrictBool] = None
 
 
 class _MicrosoftDisconnectRequest(BaseModel):
@@ -4990,13 +5824,11 @@ def _ms_device_flow_worker(flow_id: str, tenant_id: str, client_id: str, account
     try:
         result = app.acquire_token_by_device_flow(flow)
         if not result or "access_token" not in result:
-            error = (result or {}).get("error") if isinstance(result, dict) else None
-            description = (result or {}).get("error_description") if isinstance(result, dict) else None
             with _ms_flow_lock():
                 _MS_DEVICE_FLOWS[flow_id]["status"] = "error"
                 _MS_DEVICE_FLOWS[flow_id]["error"] = {
                     "error_code": "authorization_failed",
-                    "message": description or error or "Microsoft device-code authorization failed.",
+                    "message": "Microsoft device-code authorization failed.",
                 }
             return
         # This cache is fresh for the explicitly authorized device flow. Persist
@@ -5059,12 +5891,12 @@ def _ms_device_flow_worker(flow_id: str, tenant_id: str, client_id: str, account
                 ],
             }
     except Exception as exc:
-        logger.error("Microsoft device-code flow failed", exc_info=True)
+        logger.warning("Microsoft device-code flow failed (%s)", type(exc).__name__)
         with _ms_flow_lock():
             _MS_DEVICE_FLOWS[flow_id]["status"] = "error"
             _MS_DEVICE_FLOWS[flow_id]["error"] = {
                 "error_code": "authorization_failed",
-                "message": str(exc),
+                "message": "Microsoft device-code authorization failed.",
             }
 
 
@@ -5105,7 +5937,7 @@ async def start_microsoft_calendar_device_flow(req: _MicrosoftDeviceStartRequest
             status_code=400,
             detail={
                 "error_code": "device_flow_start_failed",
-                "message": flow.get("error_description") if isinstance(flow, dict) else "Could not start Microsoft device-code flow.",
+                "message": "Could not start Microsoft device-code flow.",
             },
         )
 
@@ -5190,6 +6022,8 @@ async def verify_microsoft_calendar(req: _MicrosoftVerifyRequest):
     if project_root and project_root not in sys.path:
         sys.path.insert(0, project_root)
     from src.tools.business.ms_graph_client import MicrosoftAccountConfig, MicrosoftGraphApiError, MicrosoftGraphClient
+    from src.tools.business.microsoft_teams import require_teams_calendar, teams_enabled
+    from src.tools.business.microsoft_booking import BookingValidationError
 
     account_key = _validate_ms_account_key_or_400(req.account_key or "default")
     persisted = _read_microsoft_calendar_account(account_key)
@@ -5269,7 +6103,9 @@ async def verify_microsoft_calendar(req: _MicrosoftVerifyRequest):
             status_code=exc.status or 400,
             detail={
                 "error_code": exc.error_code,
-                "message": str(exc),
+                "message": ("Verify the signed-in account and correct user_principal_name."
+                            if exc.error_code == "account_identity_mismatch"
+                            else "Microsoft Graph could not verify the selected calendar."),
             },
         )
     if not isinstance(matched, dict) or not matched.get("id"):
@@ -5282,6 +6118,14 @@ async def verify_microsoft_calendar(req: _MicrosoftVerifyRequest):
         )
     if matched.get("canEdit") is False:
         raise HTTPException(status_code=403, detail={"error_code": "calendar_read_only", "message": "The selected calendar is read-only; choose an editable calendar."})
+    try:
+        mode = req.teams_enabled
+        if mode is None:
+            mode = teams_enabled((_read_merged_config_dict().get("tools") or {}).get("microsoft_calendar") or {})
+        if mode:
+            require_teams_calendar(matched)
+    except BookingValidationError as exc:
+        raise HTTPException(status_code=400, detail={"error_code": exc.code, "message": str(exc)})
     return {
         "status": "ok",
         "can_edit": matched.get("canEdit"),
@@ -5290,6 +6134,9 @@ async def verify_microsoft_calendar(req: _MicrosoftVerifyRequest):
         "calendar_id": calendar_id,
         "calendar_name": matched.get("name") or "",
         "configured_timezone": timezone,
+        "teams_enabled": mode,
+        "teams_supported": "teamsForBusiness" in (matched.get("allowedOnlineMeetingProviders") or []),
+        "allowed_online_meeting_providers": matched.get("allowedOnlineMeetingProviders") or [],
     }
 
 
@@ -5337,6 +6184,12 @@ async def disconnect_microsoft_calendar(req: _MicrosoftDisconnectRequest):
     return {"status": "success", "removed": removed, "token_cache_path": safe_path}
 
 
+@router.get("/providers/voice-catalog/{kind}")
+async def get_provider_voice_catalog(kind: str):
+    """Voice choices for the provider editor, including the first unsaved instance."""
+    return provider_voice_meta(kind)
+
+
 @router.get("/providers/meta")
 async def get_providers_voice_meta():
     """Per-provider voice metadata for the Agent form (v7.3.0).
@@ -5349,11 +6202,6 @@ async def get_providers_voice_meta():
     Catalog + kind inference live in src/utils/voice_catalog.py (single source
     shared with the engine's soft validation).
     """
-    project_root = getattr(settings, "PROJECT_ROOT", None)
-    if project_root and project_root not in sys.path:
-        sys.path.insert(0, project_root)
-    from src.utils.voice_catalog import full_agent_kind, provider_voice_meta
-
     cfg = _read_merged_config_dict() or {}
     providers = cfg.get("providers") or {}
     out = []
@@ -5365,9 +6213,14 @@ async def get_providers_voice_meta():
         voice_field = meta.get("voice_field")
         default_voice = entry.get(voice_field) if voice_field else None
         agent_language = None
+        tts_version = None
         if kind == "deepgram":
             raw_language = str(entry.get("agent_language") or "en").strip().lower()
             agent_language = raw_language.replace("_", "-").split("-", 1)[0] or "en"
+            from src.config.loaders import _expand_env_vars_with_defaults
+            with _temporary_dotenv(settings.ENV_PATH):
+                version = _expand_env_vars_with_defaults(str(entry.get("tts_version") or "v1"))
+                tts_version = "v2" if version == "v2" else "v1"
         out.append({
             "name": name,
             "kind": kind,
@@ -5377,5 +6230,6 @@ async def get_providers_voice_meta():
             "voices": meta["voices"],
             "default_voice": default_voice,
             "agent_language": agent_language,
+            "tts_version": tts_version,
         })
     return {"providers": out}

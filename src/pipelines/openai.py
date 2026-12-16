@@ -17,7 +17,7 @@ import uuid
 import wave
 from io import BytesIO
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Callable, Dict, Iterable, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -28,9 +28,11 @@ from ..audio import (
     resample_audio,
     resolve_output_resampler_policy,
 )
-from ..config import AppConfig, OpenAIProviderConfig
+from ..config import AppConfig, OpenAIProviderConfig, resolve_openai_tts_transport
+from ..utils.provider_catalog import provider_default
 from ..logging_config import get_logger
 from .base import LLMComponent, STTComponent, TTSComponent, LLMResponse
+from .openai_realtime_tts import RealtimeTTSPool
 from ..tools.registry import tool_registry
 
 logger = get_logger(__name__)
@@ -86,6 +88,37 @@ def _make_ws_headers(options: Dict[str, Any]) -> Iterable[tuple[str, str]]:
     return headers
 
 
+def _tool_call_slot(accum: Dict[int, Dict[str, Any]], tc_delta: Dict[str, Any]) -> int:
+    """Pick the accumulator slot a streamed tool call delta belongs to.
+
+    OpenAI sends an ``index`` on every delta. OpenAI-compatible servers (Gemini,
+    Ollama and others) may omit it or reuse one index for different calls; without
+    this, every call would share a slot and overwrite each other's name and
+    concatenate their arguments. A known id takes precedence over the index.
+    An unseen id at an occupied index starts a new call. Anonymous fragments
+    continue the most recently updated call for their index, or overall when
+    the index is missing. Slots retain their original response ordering.
+    """
+    call_id = tc_delta.get("id")
+    index = tc_delta.get("index")
+    if call_id:
+        for slot, entry in accum.items():
+            if entry["id"] == call_id:
+                return slot
+    if index is not None:
+        same_index = [slot for slot, entry in accum.items() if entry["index"] == index]
+        if not same_index:
+            return index if index not in accum else max(accum) + 1
+        slot = same_index[-1]
+        # Ollama sends distinct calls, each with its own id, all at index 0
+        if call_id and accum[slot]["id"] and accum[slot]["id"] != call_id:
+            return max(accum) + 1
+        return slot
+    if not call_id and not (tc_delta.get("function") or {}).get("name") and accum:
+        return next(reversed(accum))
+    return max(accum) + 1 if accum else 0
+
+
 def _make_http_headers(options: Dict[str, Any]) -> Dict[str, str]:
     headers = {
         "Authorization": f"Bearer {options['api_key']}",
@@ -120,6 +153,8 @@ def _decode_audio_payload(raw_bytes: bytes) -> bytes:
 
 class OpenAISTTAdapter(STTComponent):
     """OpenAI Speech-to-Text adapter using /v1/audio/transcriptions (Whisper-style REST)."""
+
+    requires_utterance_buffer = True
 
     def __init__(
         self,
@@ -202,11 +237,11 @@ class OpenAISTTAdapter(STTComponent):
         # Validate response_format per model family (per OpenAI speech-to-text guide).
         model_lower = str(merged.get("model") or "").strip().lower()
         response_format = str(merged.get("response_format") or "json").strip().lower()
-        if model_lower.startswith("gpt-4o-") and "transcribe" in model_lower:
+        if model_lower == "gpt-transcribe" or (model_lower.startswith("gpt-4o-") and "transcribe" in model_lower):
             if model_lower == "gpt-4o-transcribe-diarize":
                 allowed_formats = {"json", "text", "diarized_json"}
             else:
-                allowed_formats = {"json", "text"}
+                allowed_formats = {"json"} if model_lower.startswith("gpt-4o-") else {"json", "text"}
             if response_format not in allowed_formats:
                 logger.warning(
                     "OpenAI STT response_format not supported for selected model; falling back to json",
@@ -405,6 +440,8 @@ class OpenAILLMAdapter(LLMComponent):
         self._session: Optional[aiohttp.ClientSession] = None
         self._default_timeout = float(self._pipeline_defaults.get("response_timeout_sec", provider_config.response_timeout_sec))
         self._pending_tool_calls_by_call: dict = {}
+        # call_id -> finish_reason of the last streamed response (None if the stream never said)
+        self._finish_reason_by_call: dict = {}
 
     async def start(self) -> None:
         logger.debug(
@@ -461,24 +498,7 @@ class OpenAILLMAdapter(LLMComponent):
         
         # Tool support: tool allowlists are resolved per-context by the engine and passed in via `merged["tools"]`.
         # Do not gate tools by provider-level flags; contexts are the source of truth for tool availability.
-        tools_list = merged.get("tools")
-        tool_schemas = []
-        call_tool_registry = self.tool_registry_or(tool_registry)
-        if tools_list and isinstance(tools_list, list):
-            for tool_name in tools_list:
-                tool = call_tool_registry.get(tool_name)
-                if tool:
-                    try:
-                        from src.tools.base import ToolPhase
-                        if getattr(tool.definition, "phase", ToolPhase.IN_CALL) != ToolPhase.IN_CALL:
-                            logger.warning("Skipping non-in-call tool in pipeline schema", tool=tool_name)
-                            continue
-                    except Exception:
-                        pass
-                    tool_schemas.append(tool.definition.to_openai_schema())
-                else:
-                    logger.warning("Tool not found in registry", tool=tool_name)
-            
+        tool_schemas = self._in_call_tool_schemas(merged, tool_registry)
         if tool_schemas:
             payload["tools"] = tool_schemas
             payload["tool_choice"] = "auto"
@@ -542,7 +562,14 @@ class OpenAILLMAdapter(LLMComponent):
 
                     message = choices[0].get("message") or {}
                     content = message.get("content", "")
-                    tool_calls = message.get("tool_calls") or []
+                    raw_tool_calls = message.get("tool_calls")
+                    tool_calls = raw_tool_calls or []
+                    metadata = {
+                        **(data.get("usage") or {}),
+                        "finish_reason": choices[0].get("finish_reason"),
+                    }
+                    if raw_tool_calls is not None and (not isinstance(raw_tool_calls, list) or raw_tool_calls):
+                        metadata["had_tool_calls"] = True
                     
                     # Log response
                     log_ctx = {
@@ -572,11 +599,11 @@ class OpenAILLMAdapter(LLMComponent):
                         return LLMResponse(
                             text=content or "",
                             tool_calls=parsed_tool_calls,
-                            metadata=data.get("usage", {})
+                            metadata=metadata,
                         )
                     
                     logger.info("OpenAI chat completion received", **log_ctx)
-                    return LLMResponse(text=content or "", tool_calls=[], metadata=data.get("usage", {}))
+                    return LLMResponse(text=content or "", tool_calls=[], metadata=metadata)
             except aiohttp.ClientError as e:
                 if self._session is None or self._session.closed:
                     logger.info("OpenAI LLM generation cancelled (session closed)", call_id=call_id)
@@ -664,6 +691,7 @@ class OpenAILLMAdapter(LLMComponent):
         Falls back to non-streaming generate() for realtime transport mode.
         """
         self._pending_tool_calls_by_call[call_id] = []
+        self._finish_reason_by_call[call_id] = None
         merged = self._compose_options(options)
         if not merged["api_key"]:
             raise RuntimeError("OpenAI LLM requires an API key")
@@ -682,14 +710,7 @@ class OpenAILLMAdapter(LLMComponent):
         payload["stream"] = True
 
         # Include tools in streaming request so the LLM can return tool calls
-        tools_list = merged.get("tools")
-        tool_schemas = []
-        call_tool_registry = self.tool_registry_or(tool_registry)
-        if tools_list and isinstance(tools_list, list):
-            for tool_name in tools_list:
-                tool = call_tool_registry.get(tool_name)
-                if tool:
-                    tool_schemas.append(tool.definition.to_openai_schema())
+        tool_schemas = self._in_call_tool_schemas(merged, tool_registry)
         if tool_schemas:
             payload["tools"] = tool_schemas
             payload["tool_choice"] = "auto"
@@ -718,6 +739,8 @@ class OpenAILLMAdapter(LLMComponent):
                         chunk = json.loads(data_str)
                         choices = chunk.get("choices", [])
                         if choices:
+                            if choices[0].get("finish_reason"):
+                                self._finish_reason_by_call[call_id] = choices[0]["finish_reason"]
                             delta = choices[0].get("delta", {})
                             content = delta.get("content")
                             if content:
@@ -725,15 +748,21 @@ class OpenAILLMAdapter(LLMComponent):
 
                             # Accumulate tool call deltas
                             for tc_delta in delta.get("tool_calls", []):
-                                idx = tc_delta.get("index", 0)
+                                idx = _tool_call_slot(_tool_call_accum, tc_delta)
                                 if idx not in _tool_call_accum:
                                     _tool_call_accum[idx] = {
                                         "id": tc_delta.get("id", ""),
                                         "name": "",
                                         "arguments": "",
                                         "type": tc_delta.get("type", "function"),
+                                        "index": tc_delta.get("index"),
                                     }
-                                entry = _tool_call_accum[idx]
+                                # Insertion order tracks the last updated call;
+                                # numeric slots preserve the final response order.
+                                entry = _tool_call_accum.pop(idx)
+                                _tool_call_accum[idx] = entry
+                                if tc_delta.get("index") is not None:
+                                    entry["index"] = tc_delta["index"]
                                 if tc_delta.get("id"):
                                     entry["id"] = tc_delta["id"]
                                 func = tc_delta.get("function", {})
@@ -766,6 +795,8 @@ class OpenAILLMAdapter(LLMComponent):
                 )
 
         except asyncio.TimeoutError as e:
+            if _tool_call_accum:
+                self._finish_reason_by_call[call_id] = None
             logger.warning(
                 "OpenAI streaming timed out; falling back to serial path",
                 call_id=call_id,
@@ -773,7 +804,64 @@ class OpenAILLMAdapter(LLMComponent):
                 error=str(e),
             )
         except aiohttp.ClientError as e:
+            if _tool_call_accum:
+                self._finish_reason_by_call[call_id] = None
             logger.error("OpenAI streaming connection error", call_id=call_id, error=str(e))
+
+    async def recover_tool_call(
+        self,
+        call_id: str,
+        transcript: str,
+        context: Dict[str, Any],
+        options: Dict[str, Any],
+        tool_name: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """One non-streaming request that offers only ``tool_name`` and requires the model to call it.
+
+        Used by the engine's opt-in transfer recovery. It has its own policy: no retry, no fallback without
+        tools, no prose. Returns the raw tool calls (``name`` and ``arguments`` as sent), or None when the
+        request fails, is refused (for example a provider without named ``tool_choice``) or times out.
+        """
+        merged = self._compose_options(options)
+        if not merged["api_key"] or merged.get("use_realtime"):
+            return None
+        merged = dict(merged, tools=[tool_name])
+        schemas = self._in_call_tool_schemas(merged, tool_registry)
+        if len(schemas) != 1:
+            return None
+        await self._ensure_session()
+        assert self._session
+        payload = self._build_chat_payload(transcript, context, merged)
+        payload["tools"] = schemas
+        payload["tool_choice"] = {"type": "function", "function": {"name": schemas[0]["function"]["name"]}}
+        url = merged["chat_base_url"].rstrip("/") + "/chat/completions"
+        try:
+            async with self._session.post(
+                url, json=payload, headers=_make_http_headers(merged), timeout=merged["timeout_sec"]
+            ) as response:
+                body = await response.text()
+                if response.status >= 400:
+                    logger.warning(
+                        "Tool recovery request refused", call_id=call_id, status=response.status, body_preview=body[:128]
+                    )
+                    return None
+            data = json.loads(body)
+            choices = data.get("choices") if isinstance(data, dict) else None
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                return None
+            message = choices[0].get("message")
+            if not isinstance(message, dict):
+                return None
+        except (asyncio.TimeoutError, aiohttp.ClientError, ValueError, AttributeError, RecursionError) as e:
+            logger.warning("Tool recovery request failed", call_id=call_id, error=str(e) or type(e).__name__)
+            return None
+        tool_calls = message.get("tool_calls") or []
+        if not isinstance(tool_calls, list) or not all(
+            isinstance(tc, dict) and tc.get("type", "function") == "function"
+            and isinstance(tc.get("function"), dict) for tc in tool_calls
+        ):
+            return None  # one malformed entry voids the whole answer
+        return [{"name": tc["function"].get("name"), "arguments": tc["function"].get("arguments")} for tc in tool_calls]
 
     async def _ensure_session(self) -> None:
         if self._session and not self._session.closed:
@@ -783,6 +871,12 @@ class OpenAILLMAdapter(LLMComponent):
 
     def _compose_options(self, runtime_options: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         runtime_options = runtime_options or {}
+        token_fields = ("max_completion_tokens", "max_tokens")
+        token_options = next(
+            (options for options in (runtime_options, self._pipeline_defaults)
+             if any(field in options for field in token_fields)),
+            {field: getattr(self._provider_defaults, field, None) for field in token_fields},
+        )
         merged = {
             "api_key": runtime_options.get("api_key", self._pipeline_defaults.get("api_key", self._provider_defaults.api_key)),
             "organization": runtime_options.get("organization", self._pipeline_defaults.get("organization", self._provider_defaults.organization)),
@@ -819,8 +913,10 @@ class OpenAILLMAdapter(LLMComponent):
             ),
             "system_prompt": runtime_options.get("system_prompt", self._pipeline_defaults.get("system_prompt")),
             "instructions": runtime_options.get("instructions", self._pipeline_defaults.get("instructions")),
-            "temperature": runtime_options.get("temperature", self._pipeline_defaults.get("temperature", 0.7)),
-            "max_tokens": runtime_options.get("max_tokens", self._pipeline_defaults.get("max_tokens")),
+            "temperature": runtime_options.get("temperature", self._pipeline_defaults.get("temperature", getattr(self._provider_defaults, "temperature", 0.7))),
+            "max_tokens": token_options.get("max_tokens"),
+            "max_completion_tokens": token_options.get("max_completion_tokens"),
+            "reasoning_effort": runtime_options.get("reasoning_effort", self._pipeline_defaults.get("reasoning_effort", getattr(self._provider_defaults, "reasoning_effort", None))),
             "timeout_sec": float(runtime_options.get("timeout_sec", self._pipeline_defaults.get("timeout_sec", self._default_timeout))),
             "use_realtime": runtime_options.get("use_realtime", self._pipeline_defaults.get("use_realtime", False)),
             "tools": runtime_options.get("tools", self._pipeline_defaults.get("tools", [])),
@@ -846,6 +942,21 @@ class OpenAILLMAdapter(LLMComponent):
             merged["chat_base_url"] = self._provider_defaults.chat_base_url
             merged["chat_model"] = self._provider_defaults.chat_model
 
+        # Defaults belong to the effective model after pipeline/runtime
+        # overrides, while explicit settings (including None) retain priority.
+        explicit_effort = next((options["reasoning_effort"] for options in (runtime_options, self._pipeline_defaults)
+                                if "reasoning_effort" in options), ...)
+        if explicit_effort is ... and "reasoning_effort" in self._provider_defaults.model_fields_set:
+            explicit_effort = self._provider_defaults.reasoning_effort
+        if explicit_effort is ...:
+            merged["reasoning_effort"] = (
+                provider_default("openai", "reasoning_effort")
+                if _url_host(merged["chat_base_url"]) == "api.openai.com" and merged["chat_model"] == provider_default("openai", "chat_model")
+                else None
+            )
+        else:
+            merged["reasoning_effort"] = explicit_effort
+
         # Fallback persona when missing
         try:
             sys_p = (merged.get("system_prompt") or "").strip()
@@ -867,16 +978,54 @@ class OpenAILLMAdapter(LLMComponent):
                 merged["instructions"] = None
         return merged
 
+    def _in_call_tool_schemas(self, merged: Dict[str, Any], tool_registry: Any = None) -> List[Dict[str, Any]]:
+        """OpenAI schemas for the configured tools, leaving out tools that are not in-call."""
+        tools_list = merged.get("tools")
+        tool_schemas: List[Dict[str, Any]] = []
+        call_tool_registry = self.tool_registry_or(tool_registry)
+        if tools_list and isinstance(tools_list, list):
+            for tool_name in tools_list:
+                tool = call_tool_registry.get(tool_name)
+                if tool and getattr(tool, "is_enabled", True):
+                    try:
+                        from src.tools.base import ToolPhase
+                        if getattr(tool.definition, "phase", ToolPhase.IN_CALL) != ToolPhase.IN_CALL:
+                            logger.warning("Skipping non-in-call tool in pipeline schema", tool=tool_name)
+                            continue
+                    except Exception:
+                        pass
+                    tool_schemas.append(tool.definition.to_openai_schema())
+                else:
+                    logger.warning("Tool not found in registry", tool=tool_name)
+        return tool_schemas
+
     def _build_chat_payload(self, transcript: str, context: Dict[str, Any], merged: Dict[str, Any]) -> Dict[str, Any]:
         messages = self._coalesce_messages(transcript, context, merged)
         payload: Dict[str, Any] = {
             "model": merged["chat_model"],
             "messages": messages,
         }
-        if merged.get("temperature") is not None:
+        model = str(merged["chat_model"]).lower()
+        official_openai = _url_host(merged.get("chat_base_url", "")) == "api.openai.com"
+        modern_openai = official_openai and model.startswith(("gpt-5", "gpt-6", "o1", "o3", "o4"))
+        effort = merged.get("reasoning_effort")
+        if modern_openai and model.startswith("gpt-6.2-"):
+            if merged.get("tools"):
+                raise ValueError("This OpenAI model requires the Responses API for tools; select gpt-6-luna or another Chat Completions tool-capable model")
+            if effort == "none":
+                raise ValueError("GPT-6.2 does not support reasoning_effort none; omit it or select a supported reasoning effort")
+        # Luna supports function calls on Chat Completions only with reasoning off.
+        if modern_openai and model.startswith("gpt-6-luna") and merged.get("tools"):
+            effort = "none"
+        if effort is not None and (modern_openai or not official_openai):
+            payload["reasoning_effort"] = effort
+        if merged.get("temperature") is not None and not modern_openai:
             payload["temperature"] = merged["temperature"]
-        if merged.get("max_tokens") is not None:
-            payload["max_tokens"] = merged["max_tokens"]
+        limit = merged.get("max_completion_tokens")
+        if limit is None:
+            limit = merged.get("max_tokens")
+        if limit is not None:
+            payload["max_completion_tokens" if modern_openai else "max_tokens"] = limit
         return payload
 
     def _coalesce_messages(self, transcript: str, context: Dict[str, Any], merged: Dict[str, Any]) -> list[Dict[str, str]]:
@@ -901,7 +1050,7 @@ class OpenAILLMAdapter(LLMComponent):
 
 
 class OpenAITTSAdapter(TTSComponent):
-    """# Milestone7: OpenAI TTS adapter calling the audio.speech REST API."""
+    """OpenAI TTS with Realtime synthesis and explicit legacy Speech API support."""
 
     wideband_output_format = {
         "encoding": "linear16",
@@ -924,9 +1073,11 @@ class OpenAITTSAdapter(TTSComponent):
         self._pipeline_defaults = options or {}
         self._session_factory = session_factory
         self._session: Optional[aiohttp.ClientSession] = None
+        self._realtime_tts = RealtimeTTSPool()
         self._chunk_size_ms = int(self._pipeline_defaults.get("chunk_size_ms", provider_config.chunk_size_ms))
 
     async def start(self) -> None:
+        self._realtime_tts.start()
         logger.debug(
             "OpenAI TTS adapter initialized",
             component=self.component_key,
@@ -934,6 +1085,7 @@ class OpenAITTSAdapter(TTSComponent):
         )
 
     async def stop(self) -> None:
+        await self._realtime_tts.stop()
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -942,13 +1094,28 @@ class OpenAITTSAdapter(TTSComponent):
         await self._ensure_session()
 
     async def close_call(self, call_id: str) -> None:
-        return
+        await self._realtime_tts.close_call(call_id)
 
     async def validate_connectivity(self, options: Dict[str, Any]) -> Dict[str, Any]:
         # The base validator expects URLs/credentials in the options dict. For OpenAI modular providers
         # those values typically live in provider defaults, so we validate using composed options.
         merged = self._compose_options(options or {})
-        return await super().validate_connectivity(merged)
+        model = str(merged["tts_model"])
+        if resolve_openai_tts_transport(merged["tts_model"], merged["tts_transport"]) != "realtime":
+            return await super().validate_connectivity(merged)
+        if not merged["api_key"]:
+            return {"healthy": False, "error": "No OpenAI Realtime TTS credential configured"}
+        options = {**merged, "timeout_sec": min(merged["tts_realtime_timeout_sec"], 15.0)}
+        try:
+            await self._realtime_tts.validate_session(options)
+        except (TimeoutError, ValueError, RuntimeError, OSError, websockets.exceptions.WebSocketException) as exc:
+            error = (
+                "OpenAI Realtime TTS model unavailable for the configured credential"
+                if "model_not_found" in str(exc)
+                else f"OpenAI Realtime TTS setup failed ({type(exc).__name__})"
+            )
+            return {"healthy": False, "error": error, "details": {"model": model}}
+        return {"healthy": True, "details": {"model": model, "session_acknowledged": True}}
 
     async def synthesize(
         self,
@@ -967,9 +1134,8 @@ class OpenAITTSAdapter(TTSComponent):
         if not api_key:
             raise RuntimeError("OpenAI TTS requires an API key")
 
-        # OpenAI audio.speech expects a small enum set for model/voice/response_format. We avoid hard-failing
-        # on unknown values (to reduce drift with upstream), but we keep "safe fallbacks" + retries for the
-        # common case where a pipeline TTS provider is swapped and stale options remain (e.g., Groq model/voice).
+        # Normalize known cross-provider remnants before selecting the transport:
+        # the configured fallback itself may now require Realtime.
         model = (merged.get("tts_model") or "").strip()
         if not model or "/" in model:
             fallback_model = (self._provider_defaults.tts_model or "tts-1").strip()
@@ -1002,6 +1168,16 @@ class OpenAITTSAdapter(TTSComponent):
                 fallback_voice=fallback_voice,
             )
             merged["voice"] = fallback_voice
+
+        transport = resolve_openai_tts_transport(merged["tts_model"], merged["tts_transport"])
+        if transport == "realtime":
+            from ..utils.voice_catalog import OPENAI_GA_VOICES
+            if merged["voice"] not in OPENAI_GA_VOICES:
+                raise ValueError("Select a supported OpenAI Realtime voice for Realtime TTS")
+            realtime_options = {**merged, "timeout_sec": merged["tts_realtime_timeout_sec"]}
+            async for chunk in self._realtime_tts.synthesize(call_id, text, realtime_options):
+                yield chunk
+            return
 
         response_format = (merged.get("response_format") or "wav").strip().lower()
         if response_format not in {"wav", "pcm"}:
@@ -1145,10 +1321,11 @@ class OpenAITTSAdapter(TTSComponent):
                 "tts_base_url",
                 runtime_options.get("base_url", self._pipeline_defaults.get("tts_base_url", self._pipeline_defaults.get("base_url", self._provider_defaults.tts_base_url))),
             ),
-            "tts_model": runtime_options.get(
-                "model",
-                self._pipeline_defaults.get("model", self._provider_defaults.tts_model),
-            ),
+            "tts_model": runtime_options.get("model", runtime_options.get("tts_model", self._pipeline_defaults.get("model", self._pipeline_defaults.get("tts_model", self._provider_defaults.tts_model)))),
+            "tts_transport": runtime_options.get("tts_transport", self._pipeline_defaults.get("tts_transport", getattr(self._provider_defaults, "tts_transport", "auto"))),
+            "tts_realtime_base_url": runtime_options.get("tts_realtime_base_url", self._pipeline_defaults.get("tts_realtime_base_url", getattr(self._provider_defaults, "tts_realtime_base_url", "wss://api.openai.com/v1/realtime"))),
+            "tts_realtime_timeout_sec": float(runtime_options.get("tts_realtime_timeout_sec", self._pipeline_defaults.get("tts_realtime_timeout_sec", self._provider_defaults.tts_realtime_timeout_sec))),
+            "tts_instructions": runtime_options.get("tts_instructions", self._pipeline_defaults.get("tts_instructions", getattr(self._provider_defaults, "tts_instructions", None))),
             "voice": runtime_options.get("voice", self._pipeline_defaults.get("voice", self._provider_defaults.voice)),
             "chunk_size_ms": runtime_options.get("chunk_size_ms", self._pipeline_defaults.get("chunk_size_ms", self._provider_defaults.chunk_size_ms)),
             "timeout_sec": float(runtime_options.get("timeout_sec", self._pipeline_defaults.get("timeout_sec", self._provider_defaults.response_timeout_sec))),
@@ -1169,6 +1346,13 @@ class OpenAITTSAdapter(TTSComponent):
                 ),
             ),
         }
+        route = {key: merged[key] for key in ("tts_model", "tts_transport", "tts_base_url")}
+        model_selected = any(key in options for options in (runtime_options, self._pipeline_defaults) for key in ("model", "tts_model")) or "tts_model" in self._provider_defaults.model_fields_set
+        if not model_selected:
+            route.pop("tts_model")
+        route = OpenAIProviderConfig(**route)
+        merged["tts_model"] = route.tts_model
+        merged["tts_transport"] = route.tts_transport
         merged["output_resampler"] = resolve_output_resampler_policy(
             provider_mode=merged.get("output_resampler")
         )[0]

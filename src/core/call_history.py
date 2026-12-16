@@ -10,15 +10,108 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_EXTERNAL_ACTIVITY_MAX_ROWS = 5000
+
+
+def _migrate_v1(conn: sqlite3.Connection) -> None:
+    """Backfill the nullable call history columns on pre-versioning installations."""
+    cur = conn.cursor()
+    existing = {str(r[1]) for r in cur.execute("PRAGMA table_info(call_records)").fetchall()}
+    if "pre_call_tool_calls" not in existing:
+        cur.execute("ALTER TABLE call_records ADD COLUMN pre_call_tool_calls TEXT")
+    if "post_call_tool_calls" not in existing:
+        cur.execute("ALTER TABLE call_records ADD COLUMN post_call_tool_calls TEXT")
+    if "routing_method" not in existing:
+        cur.execute("ALTER TABLE call_records ADD COLUMN routing_method TEXT")
+    if "voice" not in existing:
+        cur.execute("ALTER TABLE call_records ADD COLUMN voice TEXT")
+    if "voice_source" not in existing:
+        cur.execute("ALTER TABLE call_records ADD COLUMN voice_source TEXT")
+    additive_columns = {
+        "called_number": "TEXT",
+        "external_platform": "TEXT",
+        "external_call_id": "TEXT",
+        "external_direction": "TEXT",
+        "external_disposition": "TEXT",
+        "external_metadata": "TEXT",
+        "call_metadata": "TEXT",
+        "call_metadata_updates": "TEXT",
+        "diagnostics_snapshot": "TEXT",
+    }
+    for name, sql_type in additive_columns.items():
+        if name not in existing:
+            cur.execute(f"ALTER TABLE call_records ADD COLUMN {name} {sql_type}")
+
+
+MIGRATIONS: list[tuple[int, Callable[[sqlite3.Connection], None]]] = [(1, _migrate_v1)]
+
+
+def current_schema_version(conn: sqlite3.Connection) -> int:
+    """Return zero for an unversioned call history database."""
+    table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'"
+    ).fetchone()
+    if table is None:
+        return 0
+    return conn.execute("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").fetchone()[0]
+
+
+@lru_cache(maxsize=128)
+def _warn_newer_schema(db_path: str, version: int, latest: int) -> None:
+    logger.warning(
+        "Call history database %s has a newer schema version (%s) than supported (%s); continuing",
+        db_path, version, latest,
+    )
+
+
+@lru_cache(maxsize=128)
+def _warn_optional_migration(db_path: str, error_type: str) -> None:
+    logger.warning(
+        "Call history migration failed (%s) for %s. Recording with available columns until restart.",
+        error_type, db_path,
+    )
+
+
+def _calendly_path_present_or_unknown(path: Path) -> bool:
+    """Treat an unreadable footprint path as requiring conservative tracking."""
+    try:
+        return path.is_file()
+    except OSError:
+        return True
+
+
+def _calendly_erasure_tracking_required() -> bool:
+    """Return whether adapter footprints require erasure for new history.
+
+    A stock installation must not accumulate provider-specific cleanup work for
+    an integration it never configured. The marker preserves a prior Calendly
+    footprint after disconnect and while the journal is temporarily unavailable.
+    Pre-upgrade history also retains an independent per-record obligation.
+    """
+    try:
+        journal = Path(os.getenv("CALENDLY_DB_PATH") or "/app/data/operator/calendly.db")
+        credential = Path(
+            os.getenv("CALENDLY_TOKEN_PATH") or "/app/project/secrets/calendly-default-token.json"
+        )
+        footprint = journal.with_name(journal.name + ".configured")
+        return any(
+            _calendly_path_present_or_unknown(path)
+            for path in (journal, credential, footprint)
+        )
+    except ValueError as exc:
+        # Invalid path state must not roll back a durable History deletion.
+        logger.warning("Calendly footprint unavailable (%s); erasure tracking retained", type(exc).__name__)
+        return True
 
 
 @dataclass
@@ -137,13 +230,23 @@ class CallHistoryStore:
     """SQLite-based call history storage."""
 
     @staticmethod
-    def _escape_like(value: str) -> str:
-        """Escape special characters for use in a SQL LIKE pattern with ESCAPE '\\'."""
-        return (
-            value
-            .replace("\\", "\\\\")
-            .replace("%", "\\%")
-            .replace("_", "\\_")
+    def _transcript_matches(history: Optional[bytes], needle: str) -> bool:
+        """SQL function: does any turn's content contain the casefolded needle?
+
+        The column is JSON that stores non-ASCII text as \\uXXXX escapes, and
+        SQLite's LOWER() folds ASCII only, so match against the decoded text.
+        """
+        try:
+            turns = json.loads(history or "[]")
+        except (TypeError, ValueError, RecursionError):
+            return False
+        if not isinstance(turns, list):
+            return False
+        return any(
+            isinstance(turn, dict)
+            and isinstance(turn.get("content"), str)
+            and needle in turn["content"].casefold()
+            for turn in turns
         )
 
     @staticmethod
@@ -159,9 +262,8 @@ class CallHistoryStore:
                 values.append(item)
         return values
 
-    @classmethod
     def _build_filter_conditions(
-        cls,
+        self,
         start_date: Optional[datetime] = None,
         end_date: Optional[datetime] = None,
         caller_number: Optional[str] = None,
@@ -210,11 +312,11 @@ class CallHistoryStore:
         if context_name:
             conditions.append("context_name = ?")
             params.append(context_name)
-        outcomes = cls._split_values(outcome)
+        outcomes = self._split_values(outcome)
         if outcomes:
             conditions.append(f"outcome IN ({', '.join('?' for _ in outcomes)})")
             params.extend(outcomes)
-        excluded = cls._split_values(exclude_outcome)
+        excluded = self._split_values(exclude_outcome)
         if excluded:
             conditions.append(f"(outcome IS NULL OR outcome NOT IN ({', '.join('?' for _ in excluded)}))")
             params.extend(excluded)
@@ -230,10 +332,12 @@ class CallHistoryStore:
             conditions.append("duration_seconds <= ?")
             params.append(max_duration)
         if transcript_search:
-            escaped = cls._escape_like(transcript_search)
-            conditions.append("LOWER(conversation_history) LIKE LOWER(?) ESCAPE '\\'")
-            params.append(f"%{escaped}%")
+            # BLOB so that undecodable bytes reach the function instead of failing the query.
+            conditions.append("transcript_matches(CAST(conversation_history AS BLOB), ?)")
+            params.append(transcript_search.casefold())
         if call_metadata_key is not None and call_metadata_value is not None:
+            if "call_metadata" not in self._columns:
+                return ["0"], []
             from src.core.call_metadata import call_metadata_json_path
 
             conditions.append("CAST(json_extract(call_metadata, ?) AS TEXT) = ?")
@@ -279,7 +383,8 @@ class CallHistoryStore:
         codec_alignment_ok INTEGER,
         barge_in_count INTEGER,
         diagnostics_snapshot TEXT,
-        created_at TEXT DEFAULT CURRENT_TIMESTAMP
+        created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        calendly_erasure_required INTEGER NOT NULL DEFAULT 1
     )
     """
     
@@ -304,7 +409,10 @@ class CallHistoryStore:
             "CALL_HISTORY_DB_PATH", 
             "/app/data/call_history.db"
         )
-        self._retention_days = int(os.getenv("CALL_HISTORY_RETENTION_DAYS", "0"))
+        try:
+            self._retention_days = int((os.getenv("CALL_HISTORY_RETENTION_DAYS") or "0").strip())
+        except ValueError:
+            self._retention_days = 0
         self._enabled = os.getenv("CALL_HISTORY_ENABLED", "true").lower() in ("true", "1", "yes")
         self._lock = threading.Lock()
         self._initialized = False
@@ -321,13 +429,44 @@ class CallHistoryStore:
                 Path(db_dir).mkdir(parents=True, exist_ok=True)
             
             with self._lock:
-                conn = self._get_connection()
+                conn = self._get_startup_connection()
                 try:
                     cursor = conn.cursor()
+                    cursor.execute("BEGIN IMMEDIATE")
                     cursor.execute(self._CREATE_TABLE_SQL)
-                    self._ensure_schema_sync(conn)
+                    cursor.execute("CREATE TABLE IF NOT EXISTS pending_calendly_purges (call_id TEXT PRIMARY KEY)")
+                    columns = {row[1] for row in cursor.execute("PRAGMA table_info(call_records)")}
+                    if "calendly_erasure_required" not in columns:
+                        # SQLite applies the default to existing rows without
+                        # copying history. Older writers also retain the prior
+                        # unconditional erasure contract if code is rolled back.
+                        # Check on every open so a missing privacy column always
+                        # blocks writes and deletion if its repair fails.
+                        cursor.execute("ALTER TABLE call_records ADD COLUMN calendly_erasure_required INTEGER NOT NULL DEFAULT 1")
+                    conn.commit()
+
+                    # The privacy guard above is mandatory. Optional migrations can
+                    # retry at the next open after their DDL and version row roll back.
+                    try:
+                        self._ensure_schema_sync(conn)
+                    except Exception as exc:
+                        _warn_optional_migration(self._db_path, type(exc).__name__)
+                    self._columns = {row[1] for row in cursor.execute("PRAGMA table_info(call_records)")}
+                    # Only application-owned identifiers are interpolated. Newer schemas
+                    # may have additional columns that must retain their own defaults.
+                    writable = [name for name in CallRecord.__dataclass_fields__ if name in self._columns]
+                    writable.append("calendly_erasure_required")
+                    placeholders = ", ".join(":" + name for name in writable)
+                    self._insert_record_sql = (
+                        f"INSERT OR REPLACE INTO call_records ({', '.join(writable)}) VALUES ({placeholders})"
+                    )
+                    cursor.execute("BEGIN IMMEDIATE")
                     for idx_sql in self._CREATE_INDEXES_SQL:
-                        cursor.execute(idx_sql)
+                        try:
+                            cursor.execute(idx_sql)
+                        except sqlite3.OperationalError as exc:
+                            if "no such column:" not in str(exc):
+                                raise
                     conn.commit()
                     self._initialized = True
                     logger.info(f"Call history database initialized: {self._db_path}")
@@ -337,52 +476,53 @@ class CallHistoryStore:
             logger.error(f"Failed to initialize call history database: {e}", exc_info=True)
             self._enabled = False
 
-    def _ensure_schema_sync(self, conn: sqlite3.Connection) -> None:
-        """
-        Best-effort additive migrations for existing installs.
+    def _get_startup_connection(self) -> sqlite3.Connection:
+        # Concurrent first opens can receive SQLITE_BUSY immediately while changing
+        # journal mode, before SQLite's normal busy timeout takes effect.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                return self._get_connection()
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
 
-        SQLite has limited ALTER TABLE support; we only add nullable columns when
-        missing — never drop or rename. Failures are logged and never block startup.
-        """
-        try:
-            cur = conn.cursor()
-            existing = {str(r[1]) for r in cur.execute("PRAGMA table_info(call_records)").fetchall()}
-            if "pre_call_tool_calls" not in existing:
-                cur.execute("ALTER TABLE call_records ADD COLUMN pre_call_tool_calls TEXT")
-            if "post_call_tool_calls" not in existing:
-                cur.execute("ALTER TABLE call_records ADD COLUMN post_call_tool_calls TEXT")
-            if "routing_method" not in existing:
-                cur.execute("ALTER TABLE call_records ADD COLUMN routing_method TEXT")
-            if "voice" not in existing:
-                cur.execute("ALTER TABLE call_records ADD COLUMN voice TEXT")
-            if "voice_source" not in existing:
-                cur.execute("ALTER TABLE call_records ADD COLUMN voice_source TEXT")
-            additive_columns = {
-                "called_number": "TEXT",
-                "external_platform": "TEXT",
-                "external_call_id": "TEXT",
-                "external_direction": "TEXT",
-                "external_disposition": "TEXT",
-                "external_metadata": "TEXT",
-                "call_metadata": "TEXT",
-                "call_metadata_updates": "TEXT",
-                "diagnostics_snapshot": "TEXT",
-            }
-            for name, sql_type in additive_columns.items():
-                if name not in existing:
-                    cur.execute(f"ALTER TABLE call_records ADD COLUMN {name} {sql_type}")
-        except Exception:
-            logger.debug("call_records schema migration failed (non-fatal)", exc_info=True)
-    
+    def _ensure_schema_sync(self, conn: sqlite3.Connection) -> None:
+        """Serialize concurrent upgrades and commit each version with its DDL."""
+        for version, migrate in MIGRATIONS:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("""
+                    CREATE TABLE IF NOT EXISTS schema_migrations (
+                        version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL
+                    )
+                """)
+                current = current_schema_version(conn)
+                if current > MIGRATIONS[-1][0]:
+                    _warn_newer_schema(self._db_path, current, MIGRATIONS[-1][0])
+                    return
+                if current < version:
+                    migrate(conn)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                        (version, datetime.now(timezone.utc).isoformat()),
+                    )
+
     def _get_connection(self) -> sqlite3.Connection:
         """Get a database connection with WAL mode and busy timeout for multi-process safety."""
         conn = sqlite3.connect(self._db_path, timeout=30.0, check_same_thread=False)  # 30s busy timeout
-        conn.row_factory = sqlite3.Row
-        # Enable WAL mode for better concurrent read/write performance
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=30000;")  # 30s in milliseconds
-        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            conn.row_factory = sqlite3.Row
+            # Enable WAL mode for better concurrent read/write performance
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=30000;")  # 30s in milliseconds
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.create_function("transcript_matches", 2, self._transcript_matches)
+        except sqlite3.Error:
+            conn.close()
+            raise
         return conn
     
     async def save(self, record: CallRecord) -> bool:
@@ -402,15 +542,6 @@ class CallHistoryStore:
             with self._lock:
                 conn = self._get_connection()
                 try:
-                    from src.core.call_metadata import (
-                        normalize_call_metadata_updates,
-                        validate_call_metadata_document,
-                    )
-
-                    call_metadata = validate_call_metadata_document(record.call_metadata or {})
-                    call_metadata_updates = normalize_call_metadata_updates(
-                        record.call_metadata_updates or []
-                    )
                     cursor = conn.cursor()
                     # Check if record with same call_id already exists (prevent duplicates)
                     cursor.execute("SELECT id FROM call_records WHERE call_id = ?", (record.call_id,))
@@ -419,62 +550,33 @@ class CallHistoryStore:
                         # Already saved, skip duplicate
                         return True
                     
-                    cursor.execute("""
-                        INSERT OR REPLACE INTO call_records (
-                            id, call_id, caller_number, caller_name, called_number,
-                            start_time, end_time, duration_seconds,
-                            provider_name, pipeline_name, pipeline_components, context_name,
-                            routing_method, voice, voice_source,
-                            conversation_history, outcome, transfer_destination, error_message,
-                            external_platform, external_call_id, external_direction,
-                            external_disposition, external_metadata,
-                            call_metadata, call_metadata_updates,
-                            tool_calls, pre_call_tool_calls, post_call_tool_calls,
-                            avg_turn_latency_ms, max_turn_latency_ms, total_turns,
-                            caller_audio_format, codec_alignment_ok, barge_in_count,
-                            diagnostics_snapshot, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """, (
-                        record.id,
-                        record.call_id,
-                        record.caller_number,
-                        record.caller_name,
-                        record.called_number,
-                        record.start_time.isoformat() if record.start_time else None,
-                        record.end_time.isoformat() if record.end_time else None,
-                        record.duration_seconds,
-                        # LOW-CH3: normalize provider casing at write so stored values
-                        # match the case-insensitive filter / provider-health buckets.
-                        (record.provider_name or "unknown").lower(),
-                        record.pipeline_name,
-                        json.dumps(record.pipeline_components),
-                        record.context_name,
-                        record.routing_method,
-                        record.voice,
-                        record.voice_source,
-                        json.dumps(record.conversation_history),
-                        record.outcome,
-                        record.transfer_destination,
-                        record.error_message,
-                        record.external_platform,
-                        record.external_call_id,
-                        record.external_direction,
-                        record.external_disposition,
-                        json.dumps(record.external_metadata),
-                        json.dumps(call_metadata),
-                        json.dumps(call_metadata_updates),
-                        json.dumps(record.tool_calls),
-                        json.dumps(record.pre_call_tool_calls),
-                        json.dumps(record.post_call_tool_calls),
-                        record.avg_turn_latency_ms,
-                        record.max_turn_latency_ms,
-                        record.total_turns,
-                        record.caller_audio_format,
-                        1 if record.codec_alignment_ok else 0,
-                        record.barge_in_count,
-                        json.dumps(record.diagnostics_snapshot or {}),
-                        record.created_at.isoformat() if record.created_at else None,
-                    ))
+                    from src.core.call_metadata import history_metadata
+                    call_metadata, call_metadata_updates, omitted = history_metadata(
+                        record.call_metadata or {}, record.call_metadata_updates or []
+                    )
+                    if omitted:
+                        logger.warning("Omitted invalid call metadata while recording the call")
+
+                    # Current writers explicitly opt into footprint-based
+                    # tracking (literal 0). Older INSERTs omit this column and
+                    # retain DEFAULT 1, including during an application rollback.
+                    values = vars(record).copy()
+                    values.update(
+                        provider_name=(record.provider_name or "unknown").lower(),
+                        call_metadata=call_metadata,
+                        call_metadata_updates=call_metadata_updates,
+                        diagnostics_snapshot=record.diagnostics_snapshot or {},
+                        calendly_erasure_required=0,
+                    )
+                    for key in ("start_time", "end_time", "created_at"):
+                        values[key] = values[key].isoformat() if values[key] else None
+                    for key in (
+                        "pipeline_components", "conversation_history", "external_metadata",
+                        "call_metadata", "call_metadata_updates", "tool_calls", "pre_call_tool_calls",
+                        "post_call_tool_calls", "diagnostics_snapshot",
+                    ):
+                        values[key] = json.dumps(values[key])
+                    cursor.execute(self._insert_record_sql, values)
                     conn.commit()
                     return True
                 except Exception as e:
@@ -511,7 +613,7 @@ class CallHistoryStore:
         persist runs first.
         """
         column = self._PHASE_COLUMN.get(phase)
-        if not self._enabled or column is None:
+        if not self._enabled or column not in self._columns:
             return False
 
         def _sync():
@@ -565,7 +667,7 @@ class CallHistoryStore:
         placeholder).
         """
         column = self._PHASE_COLUMN.get(phase)
-        if not self._enabled or column is None:
+        if not self._enabled or column not in self._columns:
             return False
 
         def _sync():
@@ -684,6 +786,7 @@ class CallHistoryStore:
         *,
         external_disposition: Optional[str],
         external_metadata: Dict[str, Any],
+        retry_action_id: Optional[str] = None,
     ) -> bool:
         """Merge a late external-dialer result into an existing history row.
 
@@ -696,6 +799,10 @@ class CallHistoryStore:
         """
         if not self._enabled:
             return True
+
+        # Keep a durable external action retryable until both fields can be saved.
+        if not {"external_metadata", "external_disposition"} <= self._columns:
+            return False
 
         def _update_sync():
             with self._lock:
@@ -718,6 +825,12 @@ class CallHistoryStore:
                         current = {}
 
                     updates = dict(external_metadata or {})
+                    if retry_action_id:
+                        applied = current.get("applied_retry_actions")
+                        applied = applied if isinstance(applied, list) else []
+                        if retry_action_id in applied:
+                            return True
+                        updates["applied_retry_actions"] = [*applied, retry_action_id]
                     previous_events = current.get("events")
                     retry_events = updates.pop("events", None)
                     current.update(updates)
@@ -842,7 +955,7 @@ class CallHistoryStore:
                     select_cols = "*"
                     if not include_details:
                         # Exclude transcript/tool payloads to keep list views fast and reduce exposure.
-                        select_cols = ", ".join([
+                        select_cols = ", ".join(col for col in (
                             "id",
                             "call_id",
                             "caller_number",
@@ -870,7 +983,7 @@ class CallHistoryStore:
                             "codec_alignment_ok",
                             "barge_in_count",
                             "created_at",
-                        ])
+                        ) if col in self._columns)
 
                     query = f"""
                         SELECT {select_cols} FROM call_records 
@@ -909,9 +1022,11 @@ class CallHistoryStore:
             return []
 
         normalized_platform = str(platform or "").strip().lower()
-        if not normalized_platform:
+        if not normalized_platform or "external_platform" not in self._columns:
             return []
         normalized_mapping_id = str(mapping_id or "").strip()
+        if normalized_mapping_id and "external_metadata" not in self._columns:
+            return []
         bounded_max_rows = max(1, min(int(max_rows), 50000))
 
         def _list_sync():
@@ -935,16 +1050,15 @@ class CallHistoryStore:
                         )
                         params.append(normalized_mapping_id)
 
+                    projection = ", ".join(col for col in (
+                        'id', 'call_id', 'caller_number', 'called_number',
+                        'start_time', 'end_time', 'duration_seconds', 'context_name', 'outcome', 'error_message',
+                        'external_platform', 'external_call_id', 'external_direction', 'external_disposition', 'external_metadata'
+                    ) if col in self._columns)
                     cursor = conn.cursor()
                     cursor.execute(
                         f"""
-                        SELECT
-                            id, call_id, caller_number, called_number,
-                            start_time, end_time, duration_seconds,
-                            context_name, outcome, error_message,
-                            external_platform, external_call_id,
-                            external_direction, external_disposition,
-                            external_metadata
+                        SELECT {projection}
                         FROM call_records
                         WHERE {' AND '.join(conditions)}
                         ORDER BY start_time DESC
@@ -1025,14 +1139,22 @@ class CallHistoryStore:
                 conn = self._get_connection()
                 try:
                     cursor = conn.cursor()
+                    cursor.execute("BEGIN IMMEDIATE")
+                    rows = cursor.execute("SELECT call_id, calendly_erasure_required FROM call_records WHERE id = ?", (record_id,)).fetchall()
+                    configured = _calendly_erasure_tracking_required()
+                    cursor.executemany("INSERT OR IGNORE INTO pending_calendly_purges(call_id) VALUES(?)",
+                                       [(row[0],) for row in rows if configured or row[1] != 0])
                     cursor.execute("DELETE FROM call_records WHERE id = ?", (record_id,))
+                    deleted = cursor.rowcount > 0
                     conn.commit()
-                    return cursor.rowcount > 0
+                    return deleted
                 finally:
                     conn.close()
         
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _delete_sync)
+        deleted = await loop.run_in_executor(None, _delete_sync)
+        await self.retry_pending_calendly_purges()
+        return deleted
     
     async def delete_before(self, before_date: datetime) -> int:
         """Delete all records before a date. Returns count deleted."""
@@ -1044,17 +1166,67 @@ class CallHistoryStore:
                 conn = self._get_connection()
                 try:
                     cursor = conn.cursor()
+                    cursor.execute("BEGIN IMMEDIATE")
+                    rows = cursor.execute("SELECT call_id, calendly_erasure_required FROM call_records WHERE start_time < ?", (before_date.isoformat(),)).fetchall()
+                    configured = _calendly_erasure_tracking_required()
+                    cursor.executemany("INSERT OR IGNORE INTO pending_calendly_purges(call_id) VALUES(?)",
+                                       [(row[0],) for row in rows if configured or row[1] != 0])
                     cursor.execute(
                         "DELETE FROM call_records WHERE start_time < ?",
                         (before_date.isoformat(),)
                     )
+                    deleted = cursor.rowcount
                     conn.commit()
-                    return cursor.rowcount
+                    return deleted
                 finally:
                     conn.close()
         
         loop = asyncio.get_event_loop()
-        return await loop.run_in_executor(None, _delete_sync)
+        deleted = await loop.run_in_executor(None, _delete_sync)
+        await self.retry_pending_calendly_purges()
+        return deleted
+
+    async def retry_pending_calendly_purges(self) -> None:
+        """Retry bounded cross-store erasure without blocking history deletion.
+
+        Call IDs are queued atomically with deletion, so a crash or an unavailable
+        Calendly journal cannot lose the erasure obligation. No caller data is
+        copied to the queue. Scrub outside the history lock; remove only after
+        success. Repeated/concurrent scrubs are idempotent.
+        """
+        if not self._enabled and not Path(self._db_path).is_file():
+            return
+
+        def _retry_sync():
+            try:
+                with self._lock:
+                    conn = self._get_connection()
+                    try:
+                        # Disabling new history collection does not revoke an
+                        # already committed erasure obligation. Older/disabled
+                        # stores without this queue have no work to retry here.
+                        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_calendly_purges'").fetchone():
+                            return
+                        calls = [r[0] for r in conn.execute("SELECT call_id FROM pending_calendly_purges LIMIT 100")]
+                    finally:
+                        conn.close()
+                if not calls:
+                    return
+                from src.core.calendly_store import scrub_deleted_calls
+                if not scrub_deleted_calls(calls):
+                    logger.debug("Calendly erasure deferred; journal absent and retry retained")
+                    return
+                with self._lock:
+                    conn = self._get_connection()
+                    try:
+                        conn.executemany("DELETE FROM pending_calendly_purges WHERE call_id=?", [(c,) for c in calls])
+                        conn.commit()
+                    finally:
+                        conn.close()
+            except Exception as exc:  # noqa: BLE001 - erasure retry must not fail history deletion
+                logger.warning("Calendly erasure deferred (%s); history deletion completed and retry retained", type(exc).__name__)
+
+        await asyncio.get_running_loop().run_in_executor(None, _retry_sync)
     
     async def get_stats(
         self,
@@ -1247,11 +1419,21 @@ class CallHistoryStore:
 
 # Global instance (lazy initialization)
 _call_history_store: Optional[CallHistoryStore] = None
+_call_history_init_lock = threading.Lock()
 
 
 def get_call_history_store() -> CallHistoryStore:
     """Get the global call history store instance."""
     global _call_history_store
     if _call_history_store is None:
-        _call_history_store = CallHistoryStore()
+        with _call_history_init_lock:
+            if _call_history_store is None:
+                _call_history_store = CallHistoryStore()
     return _call_history_store
+
+
+async def get_call_history_store_async() -> CallHistoryStore:
+    """Acquire the process singleton without blocking an event loop on first open."""
+    if _call_history_store is None:
+        return await asyncio.to_thread(get_call_history_store)
+    return get_call_history_store()

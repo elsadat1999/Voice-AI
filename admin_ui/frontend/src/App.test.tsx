@@ -7,6 +7,7 @@ import axios from 'axios';
 import { SetupGuard } from './App';
 
 vi.mock('axios');
+vi.mock('./components/layout/AppShell', () => ({ default: ({ children }: { children: React.ReactNode }) => <main aria-label="Application">{children}</main> }));
 
 const guardedRoutes = (
   <MemoryRouter initialEntries={['/one']}>
@@ -23,6 +24,30 @@ describe('SetupGuard', () => {
   beforeEach(() => {
     vi.mocked(axios.get).mockReset();
     vi.mocked(axios.isAxiosError).mockReset();
+  });
+
+  it.each([{ configured: false }, { configured: true, resume_required: true }])('routes fresh/incomplete setup to the wizard and permits an explicit return to Dashboard', async (status) => {
+    vi.mocked(axios.get).mockResolvedValue({ data: status });
+    render(<MemoryRouter initialEntries={['/']}><SetupGuard><Routes>
+      <Route path="/" element={<span>Dashboard content</span>} />
+      <Route path="/wizard" element={<><span>First call setup</span><Link to="/">Continue to Dashboard</Link></>} />
+    </Routes></SetupGuard></MemoryRouter>);
+    expect(await screen.findByText('First call setup')).toBeTruthy();
+    expect(screen.queryByText('Dashboard content')).toBeNull();
+    fireEvent.click(screen.getByText('Continue to Dashboard'));
+    expect(await screen.findByText('Dashboard content')).toBeTruthy();
+    expect(axios.get).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows the shell during setup detection and defers the page until configured', async () => {
+    let ready!: (value: { data: { configured: boolean } }) => void;
+    vi.mocked(axios.get).mockReturnValue(new Promise(resolve => { ready = resolve; }));
+    render(guardedRoutes);
+    const shell = screen.getByRole('main', {name: 'Application'});
+    expect(screen.queryByText('Page one')).toBeNull();
+    ready({data: {configured: true}});
+    await screen.findByText('Page one');
+    expect(screen.getByRole('main', {name: 'Application'})).toBe(shell);
   });
 
   it('does not repeat setup detection on ordinary route changes', async () => {

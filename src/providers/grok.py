@@ -1,16 +1,9 @@
 """
 xAI Grok Voice Agent realtime provider implementation.
 
-This module integrates xAI's server-side Voice Agent WebSocket transport into
-the Asterisk AI Voice Agent. The default audio path is μ-law @ 8 kHz passthrough
-both inbound and outbound — Asterisk's native telephony format streams directly
-to xAI without resampling. A PCM16 fallback branch is preserved in code and
-gated by GrokProviderConfig.provider_input_encoding="linear16".
-
-xAI's Voice Agent API is OpenAI-Realtime-compatible at the wire level with three
-deviations: session.update uses the nested ``audio.{input,output}.format`` shape;
-the text-delta event is ``response.text.delta`` (not ``response.output_text.delta``);
-a 30-min session cap applies (we warn at 28 min and let xAI close cleanly).
+The default telephony path forwards 8 kHz μ-law caller audio to xAI and
+requests 24 kHz PCM16 assistant audio for conversion to the Asterisk target.
+Grok uses nested audio formats in session.update and emits text-delta aliases.
 
 # SYNC-WITH-OPENAI-REALTIME: This module is a structural sibling of
 # src/providers/openai_realtime.py. Bug fixes to shared logic (barge-in, audio
@@ -27,7 +20,8 @@ import os
 import time
 import uuid
 import audioop
-from typing import Any, Dict, Optional, List
+from functools import partial
+from typing import Any, Dict, Optional, List, Literal
 
 import websockets
 from .connection_recovery import connect_with_recovery
@@ -45,6 +39,7 @@ from ..audio import (
     resolve_output_resampler_policy,
 )
 from ..config import GrokProviderConfig
+from ..utils.voice_catalog import GROK_BUILTIN_IDS
 
 # Tool calling support
 from src.tools.registry import tool_registry
@@ -53,6 +48,14 @@ from src.tools.execution_history import record_in_call_tool_result
 from src.tools.telephony.hangup_policy import text_contains_marker_word
 
 logger = get_logger(__name__)
+
+
+# Names used by the current nested session format and older realtime sessions.
+_GROK_AUDIO_CODECS = {
+    "audio/pcm": "pcm16", "pcm16": "pcm16", "linear16": "pcm16", "slin": "pcm16", "slin16": "pcm16",
+    "audio/pcmu": "g711_ulaw", "g711_ulaw": "g711_ulaw", "ulaw": "g711_ulaw", "mulaw": "g711_ulaw", "mu-law": "g711_ulaw",
+    "audio/pcma": "g711_alaw", "g711_alaw": "g711_alaw", "alaw": "g711_alaw",
+}
 
 
 def _log_provider_task_exception(task: asyncio.Task) -> None:
@@ -98,6 +101,9 @@ class GrokProvider(AIProviderInterface):
     4. stop_session() -> closes the WebSocket and cancels background tasks.
     """
 
+    _GREETING_QUIET_SECONDS = 1.0
+    _GREETING_RECOVERY_SECONDS = 6.0
+
     def __init__(
         self,
         config: GrokProviderConfig,
@@ -109,7 +115,7 @@ class GrokProvider(AIProviderInterface):
         self.set_provider_identity(provider_key=provider_key, provider_kind="grok")
         self.provider_key: str = provider_key
         self.config = config
-        self._session_started_ts: float = 0.0  # for 30-min session cap warning
+        self._session_started_ts: float = 0.0  # for the long-session warning
         self._session_warned_long_session: bool = False
         self.websocket: Optional[ClientConnection] = None
         self._receive_task: Optional[asyncio.Task] = None
@@ -131,7 +137,11 @@ class GrokProvider(AIProviderInterface):
         # until xAI creates the replacement response.
         self._drop_output_until_next_response: bool = False
         self._greeting_response_id: Optional[str] = None  # Track greeting to protect from barge-in
-        self._greeting_completed: bool = False  # Track if greeting has finished
+        self._greeting_completed = True  # False only while an explicit greeting is outstanding.
+        self._greeting_retry_task: Optional[asyncio.Task] = None  # One attempt per call.
+        self._caller_speaking = False
+        self._last_created_response_id = None
+        self._last_greeting_vad_edge = 0.0
         # Debounce engine-level barge-in signals (prevents flush storms).
         self._last_barge_in_emit_ts: float = 0.0
         self._farewell_response_id: Optional[str] = None  # Track farewell response for hangup
@@ -211,7 +221,7 @@ class GrokProvider(AIProviderInterface):
         self._last_commit_ts: float = 0.0
         # Serialize append/commit to avoid empty commits from races
         self._audio_lock: asyncio.Lock = asyncio.Lock()
-        self._provider_output_format: str = "pcm16"
+        self._provider_output_format = _GROK_AUDIO_CODECS.get((config.output_encoding or "").lower(), "pcm16")
         self._provider_reported_output_rate: Optional[int] = None
         self._output_meter_start_ts: float = 0.0
         self._output_meter_last_log_ts: float = 0.0
@@ -221,11 +231,9 @@ class GrokProvider(AIProviderInterface):
             float(self.config.output_sample_rate_hz) if getattr(self.config, "output_sample_rate_hz", None) else None
         )
         self._session_output_bytes_per_sample: int = 2
-        self._session_output_encoding: str = "pcm16"
         # Output format acknowledgment flag: only enable μ-law pass-through after server ACK
         self._outfmt_acknowledged: bool = False
         # Heuristic inference state when provider does not ACK output format
-        self._inferred_provider_encoding: Optional[str] = None
         self._inference_logged: bool = False
         # Egress pacing and buffering (telephony cadence)
         self._egress_pacer_enabled: bool = bool(getattr(config, "egress_pacer_enabled", True))
@@ -363,58 +371,57 @@ class GrokProvider(AIProviderInterface):
             wideband_output_sample_rate_hz=16000,
         )
     
+    def _ack_audio_format(self, session: Dict[str, Any], direction: str) -> tuple[Optional[str], Optional[int]]:
+        audio = session.get("audio")
+        channel = audio.get(direction) if isinstance(audio, dict) else None
+        fmt = channel.get("format") if isinstance(channel, dict) else None
+        if fmt is None:
+            fmt = session.get(f"{direction}_audio_format")
+        encoding = self._extract_encoding(fmt)
+        rate = self._extract_sample_rate(fmt)
+        if rate not in (8000, 16000, 22050, 24000, 32000, 44100, 48000):
+            rate = None
+        # Only PCM has a configurable sample rate in xAI's session schema.
+        if encoding is None and rate is not None:
+            encoding = "audio/pcm"
+        return _GROK_AUDIO_CODECS.get(encoding), rate
+
+    def _set_output_format(self, codec: str, rate: int, *, acknowledged: bool) -> None:
+        if (codec, rate) != (self._provider_output_format, self._active_output_sample_rate_hz):
+            self._output_resample_state = None
+            self._output_resampler_logged = False
+            self._provider_reported_output_rate = None
+            self._reset_output_meter()
+        self._provider_output_format = codec
+        self._active_output_sample_rate_hz = rate
+        self._session_output_bytes_per_sample = 2 if codec == "pcm16" else 1
+        self._outfmt_acknowledged = acknowledged
+
+    def _ack_output_rate(self, codec: str, reported_rate: Optional[int]) -> int:
+        if codec in ("g711_ulaw", "g711_alaw"):
+            return 8000
+        if reported_rate:
+            return reported_rate
+        # Some legacy acknowledgements name PCM without a rate. Keep the
+        # requested/negotiated PCM rate, including a mid-call format update.
+        if codec == self._provider_output_format and self._active_output_sample_rate_hz:
+            return int(self._active_output_sample_rate_hz)
+        return 24000
+
     def parse_ack(self, event_data: Dict[str, Any]) -> Optional[ProviderCapabilities]:
-        """
-        Parse session.updated event from Grok Voice Agent API to extract negotiated formats.
-        
-        Returns capabilities based on provider ACK, or None if not a session.updated event.
-        """
-        event_type = event_data.get('type')
-        if event_type != 'session.updated':
+        if event_data.get("type") != "session.updated":
             return None
-        
         try:
-            session = event_data.get('session', {})
-            
-            # Grok session.updated includes input_audio_format and output_audio_format
-            input_format = session.get('input_audio_format', 'pcm16')
-            output_format = session.get('output_audio_format', 'pcm16')
-            
-            audio = session.get("audio", {}) if isinstance(session, dict) else {}
-            input_audio = audio.get("input", {}) if isinstance(audio, dict) else {}
-            output_audio = audio.get("output", {}) if isinstance(audio, dict) else {}
-            input_format_obj = input_audio.get("format", {}) if isinstance(input_audio, dict) else {}
-            output_format_obj = output_audio.get("format", {}) if isinstance(output_audio, dict) else {}
-            input_rate = int(
-                input_format_obj.get("rate")
-                or getattr(self.config, "provider_input_sample_rate_hz", 0)
-                or 24000
-            )
-            output_rate = int(
-                output_format_obj.get("rate")
-                or getattr(self.config, "output_sample_rate_hz", 0)
-                or 24000
-            )
-            
-            # Map xAI format names to our encoding names
-            format_map = {
-                'pcm16': 'linear16',
-                'g711_ulaw': 'mulaw',
-                'g711_alaw': 'alaw',
-            }
-            
-            input_enc = format_map.get(input_format, input_format)
-            output_enc = format_map.get(output_format, output_format)
-            
-            logger.info(
-                "Parsed Grok session.updated ACK",
-                call_id=self._call_id,
-                input_format=input_format,
-                output_format=output_format,
-                input_sample_rate=input_rate,
-                output_sample_rate=output_rate,
-            )
-            
+            session = event_data.get("session") or {}
+            input_codec, input_rate = self._ack_audio_format(session, "input")
+            output_codec, output_rate = self._ack_audio_format(session, "output")
+            names = {"pcm16": "linear16", "g711_ulaw": "mulaw", "g711_alaw": "alaw"}
+            input_codec = input_codec or _GROK_AUDIO_CODECS.get(self.config.provider_input_encoding, "pcm16")
+            input_enc = names[input_codec]
+            output_codec = output_codec or self._provider_output_format
+            output_enc = names[output_codec]
+            input_rate = (input_rate or self.config.provider_input_sample_rate_hz) if input_codec == "pcm16" else 8000
+            output_rate = self._ack_output_rate(output_codec, output_rate)
             return ProviderCapabilities(
                 input_encodings=[input_enc],
                 input_sample_rates_hz=[input_rate],
@@ -432,11 +439,20 @@ class GrokProvider(AIProviderInterface):
             return None
 
     async def start_session(self, call_id: str, context: Optional[Dict[str, Any]] = None):
+        self._handoff_evidence.reset(call_id)
         if not self.config.api_key:
             raise ValueError("Grok Voice Agent provider requires XAI_API_KEY (or per-instance api_key_file)")
 
         await self.stop_session()
         self._call_id = call_id
+        self._greeting_completed = True
+        self._greeting_response_id = None
+        self._greeting_retry_task = None
+        self._caller_speaking = False
+        self._last_created_response_id = None
+        self._last_greeting_vad_edge = 0.0
+        self._last_final_user_text = ""
+        self._current_response_id = None
         self._pending_response = False
         self._in_audio_burst = False
         self._first_output_chunk_logged = False
@@ -820,6 +836,7 @@ class GrokProvider(AIProviderInterface):
                 'called_number': getattr(self, '_called_number', None),
                 'context_name': getattr(self, '_context_name', None),
                 'session_store': getattr(self, '_session_store', None),
+                'expected_session': getattr(self, '_tool_owner_session', None),
                 'ari_client': getattr(self, '_ari_client', None),
                 'config': getattr(self, '_full_config', None),
                 'allowed_tools': self._allowed_tools,
@@ -828,6 +845,7 @@ class GrokProvider(AIProviderInterface):
             }
             
             # Execute tool via adapter
+            handoff_origin = self._handoff_evidence.turn(self._call_id, event_data.get("response_id") or getattr(self, "_current_response_id", None))["id"]
             result = await self.tool_adapter.handle_tool_call_event(event_data, context)
 
             # Check if this is a hangup_call tool that will trigger hangup
@@ -844,6 +862,7 @@ class GrokProvider(AIProviderInterface):
                     )
 
             await record_in_call_tool_result(
+                expected_session=getattr(self, "_tool_owner_session", None),
                 session_store=getattr(self, "_session_store", None),
                 call_id=self._call_id,
                 tool_call_id=function_call_id,
@@ -857,6 +876,18 @@ class GrokProvider(AIProviderInterface):
 
             # Wait for response.done before submitting function_call_output (see
             # _await_parent_response_done for the full rationale).
+            await self.prepare_handoff_result(result, self._call_id, handoff_origin)
+            context["handoff_result_sent"] = self.handoff_result_sent
+            action = result.get("deferred_transfer")
+            parent_id = event_data.get("response_id")
+            if (
+                parent_id and tool_registry.canonicalize_tool_name(function_name) == "blind_transfer"
+                and result.get("status") == "success" and isinstance(action, dict)
+                and action.get("source_tool") == "blind_transfer" and action.get("id")
+                and result.get("message") and result.get("ai_should_speak", True)
+            ):
+                context["handoff_result_sent"] = partial(self.handoff_result_sent, origin_id=parent_id)
+
             await self._await_parent_response_done(event_data, function_name=function_name)
 
             # Send result back to Grok
@@ -913,6 +944,7 @@ class GrokProvider(AIProviderInterface):
         except asyncio.CancelledError:
             if not tool_result_recorded:
                 await record_in_call_tool_result(
+                    expected_session=getattr(self, "_tool_owner_session", None),
                     session_store=getattr(self, "_session_store", None),
                     call_id=self._call_id,
                     tool_call_id=function_call_id,
@@ -932,6 +964,7 @@ class GrokProvider(AIProviderInterface):
             )
             if not tool_result_recorded:
                 await record_in_call_tool_result(
+                    expected_session=getattr(self, "_tool_owner_session", None),
                     session_store=getattr(self, "_session_store", None),
                     call_id=self._call_id,
                     tool_call_id=function_call_id,
@@ -1017,6 +1050,7 @@ class GrokProvider(AIProviderInterface):
             except Exception:
                 pass
             previous_call_id = self._call_id
+            self._handoff_evidence.reset(previous_call_id)
             self._receive_task = None
             self._keepalive_task = None
             self._greeting_vad_task = None
@@ -1106,15 +1140,21 @@ class GrokProvider(AIProviderInterface):
         base = base.rstrip("/")
         return f"{base}?model={self.config.model}"
 
+    def _audio_output_config(self, mime_type: str, rate: int) -> Dict[str, Any]:
+        output: Dict[str, Any] = {"format": {"type": mime_type, "rate": rate}}
+        if self.config.speed is not None:
+            output["speed"] = self.config.speed
+        return output
+
     async def _send_session_update(self):
         """Build and send the xAI Grok session.update payload.
 
-        xAI shape (per https://docs.x.ai/developers/model-capabilities/audio/voice-agent):
+        xAI shape (per https://docs.x.ai/developers/model-capabilities/audio/speech-to-speech):
           - voice, instructions, turn_detection at session level
           - audio.{input,output}.format with MIME type ("audio/pcm" / "audio/pcmu" /
             "audio/pcma") and rate
           - tools array (function tools + optional xAI-native extras)
-        No ``transcription``, no ``output_modalities``, no GA/Beta dialect branching.
+        Optional transcription hints belong under audio.input.transcription.
         """
         output_enc = (self.config.output_encoding or "ulaw").lower()
         input_enc = (getattr(self.config, "provider_input_encoding", None) or "ulaw").lower()
@@ -1139,9 +1179,17 @@ class GrokProvider(AIProviderInterface):
             "voice": self._session_voice or self.config.voice,
             "audio": {
                 "input":  {"format": {"type": in_fmt_type,  "rate": in_rate}},
-                "output": {"format": {"type": out_fmt_type, "rate": out_rate}},
+                "output": self._audio_output_config(out_fmt_type, out_rate),
             },
         }
+
+        transcription = self.config.model_dump(include={"keyterms", "language_hint"}, exclude_none=True)
+        if transcription:
+            session["audio"]["input"]["transcription"] = transcription
+        if self.config.reasoning_effort is not None:
+            session["reasoning"] = {"effort": self.config.reasoning_effort}
+        if self.config.pronunciation_replacements is not None:
+            session["replace"] = self.config.pronunciation_replacements
 
         # turn_detection at session level (xAI shape, NOT nested under audio.input)
         td_config: Dict[str, Any] = {
@@ -1224,16 +1272,26 @@ class GrokProvider(AIProviderInterface):
             input_rate=in_rate,
             output_format=out_fmt_type,
             output_rate=out_rate,
-            voice=self.config.voice,
+            requested_speed=self.config.speed,
+            voice=session["voice"],
             tool_count=len(tools) if tools else 0,
         )
 
+        self._reset_output_meter()
+        self._output_resample_state = None
+        self._output_resampler_logged = False
+        self._inference_logged = False
+        self._set_output_format(_GROK_AUDIO_CODECS[out_fmt_type], out_rate, acknowledged=False)
+        self._provider_reported_output_rate = None
         await self._send_json(payload)
 
-    async def _send_explicit_greeting(self):
+    async def _send_explicit_greeting(
+        self, *, after_cancelled_id: Optional[str] = None, retry_deadline: Optional[float] = None
+    ) -> Literal["sent", "wait_for_quiet", "suppressed"]:
         greeting = (self.config.greeting or "").strip()
-        if not greeting or not self.websocket or self.websocket.state.name != "OPEN":
-            return
+        websocket = self.websocket
+        if not greeting or not websocket or websocket.state.name != "OPEN":
+            return "suppressed"
 
         # Per Grok Voice Agent docs: Disable turn_detection during greeting
         # to prevent user speech from interrupting the greeting
@@ -1253,8 +1311,8 @@ class GrokProvider(AIProviderInterface):
             }
             await self._send_json(disable_vad_payload)
         
-        # Small delay to ensure VAD disable is processed
-        await asyncio.sleep(0.1)
+            # Give the beta VAD update time to apply before requesting audio.
+            await asyncio.sleep(0.1)
 
         # Build response.create payload
         if self._is_ga:
@@ -1278,15 +1336,33 @@ class GrokProvider(AIProviderInterface):
                 },
             }
         
-        logger.info(
-            "🎤 Sending greeting response.create",
-            call_id=self._call_id,
-            greeting_preview=greeting[:50] + "..." if len(greeting) > 50 else greeting,
-        )
+        async with self._send_lock:
+            # Input events continue while other writes hold the lock. Claim the
+            # next response only when we can send on the same live connection.
+            if websocket is not self.websocket or websocket.state.name != "OPEN" or self._closing or self._closed:
+                return "suppressed"
+            if self._is_ga and (
+                self._last_created_response_id != after_cancelled_id or self._last_final_user_text
+            ):
+                return "suppressed"
+            if retry_deadline is not None:
+                now = asyncio.get_running_loop().time()
+                if now >= retry_deadline or self._pending_response or self._current_response_id:
+                    return "suppressed"
+                if self._caller_speaking or now - self._last_greeting_vad_edge < self._GREETING_QUIET_SECONDS:
+                    return "wait_for_quiet"
+                logger.info("Retrying silent Grok greeting after pickup", call_id=self._call_id)
 
-        await self._send_json(response_payload)
-        self._pending_response = True
-        
+            logger.info(
+                "🎤 Sending greeting response.create",
+                call_id=self._call_id,
+                greeting_preview=greeting[:50] + "..." if len(greeting) > 50 else greeting,
+            )
+            self._greeting_response_id = None
+            self._greeting_completed = False
+            await websocket.send(json.dumps(response_payload))
+            self._pending_response = True
+
         logger.info(
             "🛡️  Greeting sent - will re-enable VAD after completion",
             call_id=self._call_id
@@ -1300,6 +1376,31 @@ class GrokProvider(AIProviderInterface):
         self._greeting_vad_task.add_done_callback(_log_provider_task_exception)
         self._background_tasks.add(self._greeting_vad_task)
         self._greeting_vad_task.add_done_callback(self._background_tasks.discard)
+        return "sent"
+
+    def _cancel_greeting_retry(self):
+        task = self._greeting_retry_task
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _retry_silent_greeting(self):
+        # A VAD start can be line noise or the caller's first words. Wait for a
+        # stop and a full quiet interval; give up if the caller keeps talking.
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        deadline = start + self._GREETING_RECOVERY_SECONDS
+        while loop.time() < deadline:
+            quiet_until = max(start, self._last_greeting_vad_edge) + self._GREETING_QUIET_SECONDS
+            remaining = quiet_until - loop.time()
+            if not self._caller_speaking and remaining <= 0:
+                outcome = await self._send_explicit_greeting(
+                    after_cancelled_id=self._greeting_response_id, retry_deadline=deadline
+                )
+                if outcome == "wait_for_quiet":
+                    continue  # A VAD edge arrived while waiting for the send lock.
+                return
+            delay = self._GREETING_QUIET_SECONDS if self._caller_speaking else remaining
+            await asyncio.sleep(min(delay, deadline - loop.time()))
 
     async def _greeting_vad_fallback(self):
         """Fallback to re-enable VAD if greeting completion detection fails."""
@@ -1474,6 +1575,7 @@ class GrokProvider(AIProviderInterface):
     
     async def _cancel_response(self, response_id: str):
         """Cancel an in-progress response in manual/non-VAD mode."""
+        self.interrupt_handoff(self._call_id)
         if not self.websocket or self.websocket.state.name != "OPEN":
             return
 
@@ -1549,9 +1651,45 @@ class GrokProvider(AIProviderInterface):
             )
             return False
 
+    async def should_preserve_transfer_playback(self, session=None) -> bool:
+        """Keep completed blind-transfer speech until its pending action retires.
+
+        Provider generation can finish seconds before caller-facing playback.
+        This protects that buffered tail only; an in-progress response retains
+        xAI's normal server-VAD interruption semantics. Read the current session
+        rather than latching a flag so cancellation and failure recovery release
+        protection immediately, including when an action is replaced.
+        """
+        if self._current_response_id or not self._call_id:
+            return False
+        if session is None:
+            if self._session_store is None:
+                return False
+            try:
+                session = await self._session_store.get_by_call_id(self._call_id)
+            except Exception:
+                logger.debug("Failed reading Grok transfer playback owner", call_id=self._call_id, exc_info=True)
+                return False
+        action = getattr(session, "pending_deferred_transfer", None)
+        return bool(
+            not self._current_response_id
+            and session is not None
+            and session.call_id == self._call_id
+            and not session.cleanup_in_progress
+            and not session.cleanup_completed
+            and isinstance(action, dict)
+            and action.get("id")
+            and action.get("kind") == "transfer"
+            and action.get("source_tool") == "blind_transfer"
+            and not action.get("_preparing")
+        )
+
     async def handle_local_barge_in(self) -> int:
         """Flush provider-side egress after AVA's local VAD interrupts playback."""
         dropped = 0
+        response_id = self._current_response_id or self._assistant_audio_response_id
+        if response_id:
+            self._handoff_evidence.turn(self._call_id, response_id)["interrupted"] = True
         self._drop_output_until_next_response = True
         try:
             async with self._pacer_lock:
@@ -1590,6 +1728,7 @@ class GrokProvider(AIProviderInterface):
             await self.on_event(
                 {
                     "type": "ProviderBargeIn",
+                    "audio_response_id": self._current_response_id or self._assistant_audio_response_id,
                     "call_id": self._call_id,
                     "provider": self.provider_event_name(),
                     "event": event_type,
@@ -1854,6 +1993,11 @@ class GrokProvider(AIProviderInterface):
             response = event.get("response", {})
             response_id = response.get("id")
             if response_id:
+                self._last_created_response_id = response_id
+                if self._greeting_response_id and self._greeting_response_id != response_id:
+                    # A subsequent turn wins even if it finishes during the quiet interval.
+                    self._cancel_greeting_retry()
+                    self._greeting_completed = True
                 if self._drop_output_until_next_response:
                     logger.info(
                         "Releasing Grok output quarantine for replacement response",
@@ -1868,7 +2012,7 @@ class GrokProvider(AIProviderInterface):
                 except Exception:
                     pass
                 
-                # Mark first response as greeting response (protected from barge-in)
+                # Protect only a response created after an explicit greeting request.
                 if not self._greeting_completed and self._greeting_response_id is None:
                     self._greeting_response_id = response_id
                     logger.info(
@@ -2009,21 +2153,13 @@ class GrokProvider(AIProviderInterface):
             return
 
         if event_type in ("response.completed", "response.error", "response.cancelled", "response.done"):
-            # Signal any function_call handler waiting on this response. The server
-            # commits output items to the conversation on response finalization, so
-            # this is the earliest point a function_call_output can be safely submitted.
-            # Cleanup happens here (not in the waiter) so a single response with
-            # multiple function_call items doesn't have one handler pop the sentinel
-            # before its siblings observe it.
-            try:
-                ev_resp = event.get("response") or {}
-                done_resp_id = ev_resp.get("id") or self._current_response_id
-                if done_resp_id:
-                    done_evt = self._response_done_events.pop(done_resp_id, None)
-                    if done_evt:
-                        done_evt.set()
-            except Exception:
-                logger.debug("Failed to signal response.done event", exc_info=True)
+            response = event.get("response") or {}
+            response_status = response.get("status")
+            done_resp_id = response.get("id") or event.get("response_id") or self._current_response_id
+            retry_greeting = False
+            origin = self._handoff_evidence.turn(self._call_id, done_resp_id)
+            if event_type in {"response.error", "response.cancelled"} or response_status in {"cancelled", "failed", "incomplete"}:
+                origin["interrupted"] = True
 
             # Track whether ANY audio was emitted during this response (not just "currently emitting").
             current_response_id = self._current_response_id
@@ -2037,8 +2173,24 @@ class GrokProvider(AIProviderInterface):
             # Note: Turn latency timer now starts on input_audio_buffer.speech_stopped
             # (moved from here for standardized measurement across providers)
             
-            await self._emit_audio_done()
-            
+            # Complete speech evidence before releasing the parent-result gate.
+            # A tool can finish while the last paced bytes or transcript are being emitted.
+            try:
+                transfer_parent = bool(origin.get("blind_transfer_parent") and done_resp_id == current_response_id)
+                if transfer_parent and origin["interrupted"]:
+                    async with self._pacer_lock:
+                        self._outbuf.clear()
+                handoff_flushed = await self.flush_handoff_pacer(transfer_parent=transfer_parent)
+                await self._emit_audio_done()
+                if (had_audio_for_response and current_response_id == done_resp_id
+                        and handoff_flushed and not self._outbuf):
+                    await self.complete_handoff_audio(self._call_id, current_response_id)
+                await self._emit_assistant_transcript(event, "", is_final=True)
+            finally:
+                done_evt = self._response_done_events.pop(done_resp_id, None)
+                if done_evt:
+                    done_evt.set()
+
             # Only emit additional audio_done if this response actually had audio output
             # This prevents premature hangup when tool responses complete (no audio yet)
             # The farewell response will emit audio_done when IT completes with audio
@@ -2066,10 +2218,18 @@ class GrokProvider(AIProviderInterface):
             # Re-enable VAD when greeting response completes
             # response.done fires when entire response is generated (not per-segment)
             # This is the correct event to wait for, not response.audio.done (which fires per-segment)
-            if (self._current_response_id == self._greeting_response_id and 
-                not self._greeting_completed and 
-                event_type in ("response.completed", "response.done")):
+            if (
+                self._greeting_response_id
+                and done_resp_id == self._current_response_id == self._greeting_response_id
+                and not self._greeting_completed
+                and event_type in ("response.completed", "response.done", "response.cancelled")
+            ):
                 self._greeting_completed = True
+                retry_greeting = (
+                    self._is_ga and (response_status == "cancelled" or event_type == "response.cancelled")
+                    and not had_audio_for_response and self._greeting_retry_task is None
+                    and not self._last_final_user_text
+                )
                 logger.info(
                     "✅ Greeting response completed - re-enabling turn_detection",
                     call_id=self._call_id,
@@ -2151,14 +2311,19 @@ class GrokProvider(AIProviderInterface):
                 pass
 
             self._pending_response = False
-            await self._emit_assistant_transcript(event, "", is_final=True)
             self._current_response_id = None  # Clear response ID after completion
+            if retry_greeting:
+                self._greeting_retry_task = asyncio.create_task(self._retry_silent_greeting())
+                self._background_tasks.add(self._greeting_retry_task)
+                self._greeting_retry_task.add_done_callback(self._background_tasks.discard)
+                self._greeting_retry_task.add_done_callback(_log_provider_task_exception)
             return
 
         if event_type == "conversation.item.input_audio_transcription.completed":
             # User speech transcription completed - works with server_vad
             transcript = event.get("transcript", "")
             if transcript:
+                self._cancel_greeting_retry()
                 logger.info(
                     "📝 User transcript received",
                     call_id=self._call_id,
@@ -2203,6 +2368,14 @@ class GrokProvider(AIProviderInterface):
 
         # Optional acks/telemetry for audio buffer operations
         if event_type and event_type.startswith("input_audio_buffer"):
+            if event_type in ("input_audio_buffer.speech_started", "input_audio_buffer.speech_stopped"):
+                self._caller_speaking = event_type.endswith("speech_started")
+                self._last_greeting_vad_edge = asyncio.get_running_loop().time()
+                # Both VAD edges, so the engine can hold a deferred transfer's
+                # silent-reply timer while the caller is talking.
+                await self.emit_caller_speech(
+                    self._call_id, started=event_type.endswith("speech_started"),
+                )
             # Track turn start time when user STOPS speaking (Milestone 21)
             # This measures: speech end → first AI audio response
             if event_type == "input_audio_buffer.speech_stopped":
@@ -2272,8 +2445,13 @@ class GrokProvider(AIProviderInterface):
                 # speakerphone — caller couldn't get a word in. The full flush is the right
                 # interaction model for telephony.
                 if event_type == "input_audio_buffer.speech_started":
+                    if await self.should_preserve_transfer_playback():
+                        logger.info(
+                            "Preserving buffered Grok transfer handoff during caller speech",
+                            call_id=self._call_id,
+                        )
                     # Never interrupt the greeting turn via platform flush.
-                    if self._greeting_response_id and not self._greeting_completed:
+                    elif self._greeting_response_id and not self._greeting_completed:
                         logger.info(
                             "🛡️  Barge-in blocked - protecting greeting response",
                             call_id=self._call_id,
@@ -2327,31 +2505,41 @@ class GrokProvider(AIProviderInterface):
         if event_type == "session.updated":
             try:
                 session = event.get("session", {})
-                input_format = session.get("input_audio_format", "pcm16")
-                output_format = session.get("output_audio_format", "pcm16")
+                output_codec, reported_rate = self._ack_audio_format(session, "output")
                 
-                # Map xAI format names to internal format names and sample rates
-                format_map = {
-                    'pcm16': ('pcm16', 24000),
-                    'g711_ulaw': ('g711_ulaw', 8000),
-                    'g711_alaw': ('g711_alaw', 8000),
-                }
-                
-                if output_format in format_map:
-                    fmt, rate = format_map[output_format]
-                    self._provider_output_format = fmt
-                    self._active_output_sample_rate_hz = rate
-                    self._outfmt_acknowledged = True
-                
+                confirmed_voice = session.get("voice")
+                requested_voice = self._session_voice or self.config.voice
+                if isinstance(confirmed_voice, str) and confirmed_voice:
+                    if requested_voice.lower() in GROK_BUILTIN_IDS:
+                        voice_matches = requested_voice.lower() == confirmed_voice.lower()
+                    else:
+                        voice_matches = requested_voice == confirmed_voice
+                    if not voice_matches:
+                        logger.warning(
+                            "Grok confirmed a different voice",
+                            call_id=self._call_id,
+                            requested_voice=requested_voice,
+                            confirmed_voice=confirmed_voice,
+                        )
+
+                if output_codec:
+                    self._set_output_format(
+                        output_codec, self._ack_output_rate(output_codec, reported_rate), acknowledged=True
+                    )
+                    if reported_rate:
+                        self._provider_reported_output_rate = reported_rate
+                        _GROK_PROVIDER_OUTPUT_RATE.set(reported_rate)
+
                 logger.info(
                     "✅ Grok session.updated ACK received",
+                    confirmed_voice=confirmed_voice,
                     call_id=self._call_id,
-                    input_format=input_format,
-                    output_format=output_format,
+                    output_format=self._provider_output_format,
+                    reported_output_rate_hz=reported_rate,
                     sample_rate=self._active_output_sample_rate_hz,
                     acknowledged=self._outfmt_acknowledged,
                 )
-                
+
                 # Unblock audio streaming (similar to Deepgram's _ack_event.set())
                 if hasattr(self, '_session_ack_event') and self._session_ack_event:
                     self._session_ack_event.set()
@@ -2378,6 +2566,8 @@ class GrokProvider(AIProviderInterface):
                 # conversation on the server side. Without this, fast tools race ahead of
                 # response.done and Grok rejects the output with invalid_tool_call_id.
                 resp_id = event.get("response_id") or self._current_response_id
+                if resp_id and tool_registry.canonicalize_tool_name(function_name) == "blind_transfer":
+                    self._handoff_evidence.turn(self._call_id, resp_id)["blind_transfer_parent"] = True
                 if resp_id and resp_id not in self._response_done_events:
                     self._response_done_events[resp_id] = asyncio.Event()
                 # Track the call_id so the error handler can correlate a later
@@ -2392,7 +2582,7 @@ class GrokProvider(AIProviderInterface):
                     response_id=resp_id,
                 )
                 # Handle function call via tool adapter
-                task = asyncio.create_task(self._handle_function_call(event))
+                task = asyncio.create_task(self._handle_function_call({**event, "response_id": resp_id}))
                 task.add_done_callback(_log_provider_task_exception)
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
@@ -2469,49 +2659,14 @@ class GrokProvider(AIProviderInterface):
             # Otherwise, normalize to PCM16 using either ACK'ed format or our declared format, then convert.
             effective_fmt = self._provider_output_format
             if not self._outfmt_acknowledged:
-                # xAI does NOT send session.updated ACK (observed empirically on live voiprnd calls
-                # 2026-05-22). Per the xAI Voice Agent docs the default output is "24 kHz PCM" and
-                # per-session output_format declarations are accepted. So trust our session.update
-                # declaration as authoritative.
-                #
-                # The prior RMS-fingerprint heuristic (compare ulaw-decoded RMS vs raw-pcm16 RMS) was
-                # unreliable: μ-law's logarithmic decode amplifies mid-range bytes regardless of source
-                # content, biasing the result toward "ulaw" for speech-shaped data. That caused
-                # pcm16-@-24kHz bytes to be mis-decoded as μ-law → garbled playback.
-                configured_enc = (self.config.output_encoding or "").lower().strip()
-                if configured_enc in ("linear16", "pcm16", "slin16", "slin"):
-                    declared_fmt = "pcm16"
-                elif configured_enc in ("ulaw", "mulaw", "g711_ulaw", "mu-law"):
-                    declared_fmt = "ulaw"
-                elif configured_enc in ("alaw", "g711_alaw"):
-                    declared_fmt = "alaw"
-                else:
-                    declared_fmt = "pcm16"  # xAI documented default
-                self._inferred_provider_encoding = declared_fmt
-                effective_fmt = declared_fmt
                 if not self._inference_logged:
-                    try:
-                        logger.info(
-                            "Grok output format not ACKed; trusting session.update declaration",
-                            call_id=self._call_id,
-                            declared=effective_fmt,
-                            configured_output_encoding=configured_enc,
-                            configured_output_sample_rate_hz=getattr(self.config, "output_sample_rate_hz", None),
-                            bytes=len(raw_bytes),
-                        )
-                    except Exception:
-                        pass
+                    logger.info(
+                        "Using requested Grok output format pending acknowledgement",
+                        call_id=self._call_id, output_format=effective_fmt,
+                        sample_rate=self._active_output_sample_rate_hz,
+                    )
                     self._inference_logged = True
 
-            # CRITICAL FIX #3: Warn loudly if format not ACKed (following Deepgram strict pattern)
-            if not self._outfmt_acknowledged and not self._inference_logged:
-                logger.warning(
-                    "⚠️ Processing audio without format ACK - using inference fallback",
-                    call_id=self._call_id,
-                    inferred_format=effective_fmt,
-                    note="Audio quality may be degraded. Grok should send session.updated ACK."
-                )
-            
             # Decode to PCM16 according to effective format
             if effective_fmt in ("g711_ulaw", "ulaw", "mulaw", "g711", "mu-law"):
                 try:
@@ -2519,18 +2674,13 @@ class GrokProvider(AIProviderInterface):
                 except Exception:
                     logger.warning("Failed to convert μ-law provider output to PCM16", call_id=self._call_id, exc_info=True)
                     return
+            elif effective_fmt == "g711_alaw":
+                pcm_provider_output = audioop.alaw2lin(raw_bytes, 2)
             else:
                 pcm_provider_output = raw_bytes
 
             target_rate = self.config.target_sample_rate_hz
-            # Determine source_rate more safely when provider hasn't ACKed.
-            # If we inferred μ-law, the true source is 8000 Hz regardless of config defaults.
-            if not self._outfmt_acknowledged and effective_fmt in ("g711_ulaw", "ulaw", "mulaw", "g711", "mu-law"):
-                source_rate = 8000
-            else:
-                source_rate = int(round(self._active_output_sample_rate_hz or self.config.output_sample_rate_hz or 0))
-                if not source_rate:
-                    source_rate = self.config.output_sample_rate_hz
+            source_rate = int(self._active_output_sample_rate_hz or self.config.output_sample_rate_hz)
             pcm_target, self._output_resample_state = resample_audio(
                 pcm_provider_output,
                 source_rate,
@@ -2559,14 +2709,11 @@ class GrokProvider(AIProviderInterface):
             if not outbound:
                 return
 
-        # Append to egress buffer and start pacer, or emit immediately if disabled
-        try:
+        # Retain bytes only when a provider pacer will consume them. The
+        # immediate/transport-paced path must not accumulate a second copy.
+        if self._egress_pacer_enabled:
             async with self._pacer_lock:
                 self._outbuf.extend(outbound)
-        except Exception:
-            logger.debug("Failed appending to pacer buffer", call_id=self._call_id, exc_info=True)
-
-        if self._egress_pacer_enabled:
             await self._ensure_pacer_started()
         else:
             # Fallback to immediate emit (legacy behavior)
@@ -2584,6 +2731,8 @@ class GrokProvider(AIProviderInterface):
                     await self.on_event(
                         {
                             "type": "AgentAudio",
+                            "audio_item_id": self._assistant_audio_item_id,
+                            "audio_content_index": self._assistant_audio_content_index,
                             "data": outbound,
                             "streaming_chunk": True,
                             "call_id": self._call_id,
@@ -2602,7 +2751,8 @@ class GrokProvider(AIProviderInterface):
                 await self.on_event(
                     {
                         "type": "AgentAudioDone",
-                        "streaming_done": True,
+                        "streaming_done": True, "_handoff_complete": False,
+                        "audio_response_id": self._current_response_id,
                         "call_id": self._call_id,
                     }
                 )
@@ -2705,6 +2855,7 @@ class GrokProvider(AIProviderInterface):
             complete += part
         if not complete:
             return
+        await self.handoff_transcript(self._call_id, complete, event.get("response_id") or (event.get("response") or {}).get("id") or self._current_response_id)
         await self._track_conversation("assistant", complete)
         await self._emit_transcript(complete, is_final=True)
 
@@ -2825,9 +2976,6 @@ class GrokProvider(AIProviderInterface):
                 except Exception:
                     logger.debug("Grok keepalive failed", call_id=self._call_id, exc_info=True)
                     break
-                # 30-min session cap warning: xAI closes the socket at the 30-min mark.
-                # Emit one structured warning at the configured threshold (default 28 min)
-                # so operators can correlate call drops with this documented limit.
                 self._maybe_warn_long_session()
         except asyncio.CancelledError:
             pass
@@ -2843,7 +2991,7 @@ class GrokProvider(AIProviderInterface):
             return
         self._session_warned_long_session = True
         logger.warning(
-            "Grok session approaching documented 30-min cap — xAI will close the socket soon",
+            "Grok session reached the configured long-session warning threshold",
             call_id=self._call_id,
             provider_key=self.provider_key,
             elapsed_seconds=int(elapsed),
@@ -2854,6 +3002,8 @@ class GrokProvider(AIProviderInterface):
         call_id = self._call_id
         if not call_id:
             return
+        self._cancel_greeting_retry()
+        self._greeting_completed = True
         # Any in-flight _handle_function_call tasks were waiting on response.done
         # sentinels for the OLD connection. Signal them now so they unblock and
         # exit cleanly instead of later trying to submit a stale
@@ -2907,11 +3057,6 @@ class GrokProvider(AIProviderInterface):
         self._output_meter_last_log_ts = 0.0
         self._output_meter_bytes = 0
         self._output_rate_warned = False
-        self._provider_reported_output_rate = None
-        try:
-            self._active_output_sample_rate_hz = float(self.config.output_sample_rate_hz)
-        except Exception:
-            self._active_output_sample_rate_hz = None
 
     def _log_session_assumptions(self) -> None:
         call_id = self._call_id
@@ -2929,7 +3074,7 @@ class GrokProvider(AIProviderInterface):
             "input_sample_rate_hz": str(getattr(self.config, "input_sample_rate_hz", "") or ""),
             "provider_input_encoding": str(getattr(self.config, "provider_input_encoding", "") or ""),
             "provider_input_sample_rate_hz": str(getattr(self.config, "provider_input_sample_rate_hz", "") or ""),
-            "output_encoding": self._session_output_encoding,
+            "output_encoding": self._provider_output_format,
             "output_sample_rate_hz": str(int(self._active_output_sample_rate_hz or getattr(self.config, "output_sample_rate_hz", "") or 0)),
             "target_encoding": str(getattr(self.config, "target_encoding", "") or ""),
             "target_sample_rate_hz": str(getattr(self.config, "target_sample_rate_hz", "") or ""),
@@ -2953,68 +3098,6 @@ class GrokProvider(AIProviderInterface):
             )
         except Exception:
             logger.debug("Failed to log Grok session assumptions", exc_info=True)
-
-    def _handle_session_info_event(self, event: Dict[str, Any]) -> None:
-        call_id = self._call_id
-        if not call_id:
-            return
-
-        session_data = event.get("session") or {}
-        output_meta = session_data.get("output_audio_format") or {}
-        provider_rate = self._extract_sample_rate(output_meta)
-        provider_encoding = self._extract_encoding(output_meta)
-
-        if provider_rate:
-            self._provider_reported_output_rate = provider_rate
-            try:
-                _GROK_PROVIDER_OUTPUT_RATE.set(provider_rate)
-            except Exception:
-                pass
-            try:
-                self._active_output_sample_rate_hz = float(provider_rate)
-            except Exception:
-                self._active_output_sample_rate_hz = provider_rate
-
-        # Acknowledge μ-law only when provider confirms it
-        enc_norm = (provider_encoding or "").lower()
-        if enc_norm in ("g711_ulaw", "ulaw", "mulaw", "mu-law") and int(provider_rate or 0) == 8000:
-            self._outfmt_acknowledged = True
-            self._provider_output_format = "g711_ulaw"
-            self._session_output_bytes_per_sample = 1
-            self._session_output_encoding = "g711_ulaw"
-        else:
-            # Default to PCM16 assumptions until μ-law is confirmed
-            self._outfmt_acknowledged = False
-            self._provider_output_format = "pcm16"
-            self._session_output_bytes_per_sample = 2
-            self._session_output_encoding = "pcm16"
-
-        info_payload = {
-            "input_encoding": str(getattr(self.config, "input_encoding", "") or ""),
-            "input_sample_rate_hz": str(getattr(self.config, "input_sample_rate_hz", "") or ""),
-            "provider_input_encoding": str(getattr(self.config, "provider_input_encoding", "") or ""),
-            "provider_input_sample_rate_hz": str(getattr(self.config, "provider_input_sample_rate_hz", "") or ""),
-            "output_encoding": provider_encoding or self._session_output_encoding,
-            "output_sample_rate_hz": str(provider_rate or self._active_output_sample_rate_hz or getattr(self.config, "output_sample_rate_hz", "") or ""),
-            "target_encoding": str(getattr(self.config, "target_encoding", "") or ""),
-            "target_sample_rate_hz": str(getattr(self.config, "target_sample_rate_hz", "") or ""),
-        }
-
-        try:
-            _GROK_SESSION_AUDIO_INFO.info(info_payload)
-        except Exception:
-            pass
-
-        try:
-            logger.info(
-                "Grok session acknowledged audio format",
-                call_id=call_id,
-                provider_output_encoding=provider_encoding,
-                provider_output_sample_rate_hz=provider_rate,
-                event_type=event.get("type"),
-            )
-        except Exception:
-            logger.debug("Failed to log Grok session metadata", exc_info=True)
 
     def _update_output_meter(self, chunk_bytes: int) -> None:
         if not chunk_bytes or not self._call_id:
@@ -3112,15 +3195,9 @@ class GrokProvider(AIProviderInterface):
                     except Exception:
                         logger.debug("Failed to log Grok output rate info", exc_info=True)
 
-            # Fallback trigger: if stream has been running >10s and measured rate remains <7.6–8 kHz, switch to PCM16@24k.
-            # Guardrail: when the server has ACKed G.711 (μ-law/a-law) output, this heuristic is unreliable because
-            # the "measured_rate" is an average over wall-clock time and naturally drops during user-speech/silence.
-            # Switching formats mid-call can introduce audible artifacts, so only allow the fallback when we are not
-            # currently in an ACKed G.711 mode.
+            # Sparse bursts and caller silence cannot invalidate a negotiated format.
             try:
-                if not self._fallback_pcm24k_done:
-                    if self._outfmt_acknowledged and self._provider_output_format in ("g711_ulaw", "g711_alaw"):
-                        return
+                if not self._fallback_pcm24k_done and not self._outfmt_acknowledged:
                     # Use pacer start when available, otherwise meter start as a conservative window
                     window_anchor = self._pacer_start_ts if self._pacer_start_ts > 0.0 else self._output_meter_start_ts
                     window = now - window_anchor if window_anchor > 0.0 else elapsed
@@ -3190,6 +3267,7 @@ class GrokProvider(AIProviderInterface):
                     if len(self._outbuf) >= chunk_bytes:
                         chunk = bytes(self._outbuf[:chunk_bytes])
                         del self._outbuf[:chunk_bytes]
+                handoff_real_audio = bool(chunk)
                 if not chunk:
                     # Underrun: emit silence to maintain cadence
                     self._pacer_underruns += 1
@@ -3221,7 +3299,7 @@ class GrokProvider(AIProviderInterface):
                 try:
                     await self.on_event(
                         {
-                            "type": "AgentAudio",
+                            "type": "AgentAudio", "_handoff_real_audio": handoff_real_audio,
                             "data": chunk,
                             "streaming_chunk": True,
                             "call_id": call_id,
@@ -3269,7 +3347,7 @@ class GrokProvider(AIProviderInterface):
         except Exception:
             pass
         if self._is_ga:
-            pcm_session = {"audio": {"output": {"format": {"type": "audio/pcm", "rate": 24000}}}}
+            pcm_session = {"audio": {"output": self._audio_output_config("audio/pcm", 24000)}}
         else:
             pcm_session = {"output_audio_format": "pcm16"}
         payload: Dict[str, Any] = {
@@ -3279,13 +3357,8 @@ class GrokProvider(AIProviderInterface):
         }
         try:
             await self._send_json(payload)
-            self._provider_output_format = "pcm16"
-            self._session_output_bytes_per_sample = 2
-            try:
-                self._active_output_sample_rate_hz = float(24000)
-            except Exception:
-                self._active_output_sample_rate_hz = 24000.0
-            self._reset_output_meter()
+            self._set_output_format("pcm16", 24000, acknowledged=False)
+            self._provider_reported_output_rate = None
         except Exception:
             logger.debug("Failed to switch Grok session to PCM16@24k", call_id=call_id, exc_info=True)
 
@@ -3295,8 +3368,8 @@ class GrokProvider(AIProviderInterface):
             # Some previews may send "pcm16@24000"
             if "@" in fmt:
                 try:
-                    return int(float(fmt.split("@", 1)[1]))
-                except (IndexError, ValueError):
+                    return int(fmt.split("@", 1)[1])
+                except (IndexError, ValueError, OverflowError):
                     return None
             return None
         if not isinstance(fmt, dict):
@@ -3306,8 +3379,10 @@ class GrokProvider(AIProviderInterface):
             if value is None:
                 continue
             try:
-                return int(float(value))
-            except (TypeError, ValueError):
+                rate = float(value)
+                if rate.is_integer():
+                    return int(rate)
+            except (TypeError, ValueError, OverflowError):
                 continue
         return None
 

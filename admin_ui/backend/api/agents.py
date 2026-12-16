@@ -1,7 +1,9 @@
 """Agents CRUD + stats + dialplan generator (A2) + templates (A3) + migration status."""
 import json, os, sqlite3, sys
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
+from typing import Literal
+from agent_appearance import normalize_avatar
 from agents_store import AgentsStore, slugify
 from starter_agents import seed_starter_agents
 from agents_migration import current_drift, acknowledge_drift, run_migration, \
@@ -17,6 +19,8 @@ router = APIRouter()
 if settings.PROJECT_ROOT not in sys.path:
     sys.path.insert(0, settings.PROJECT_ROOT)
 from src.utils.email_validator import EmailValidator
+from services.agent_secrets import is_opaque_marker, public_agent_row, restore_agent_fields
+from services.private_inputs import PrivateInputRoute
 from src.tools.runtime_config import (
     ToolConfigPolicyError,
     dump_agent_tool_configs,
@@ -26,6 +30,13 @@ from src.tools.telephony.hangup_policy import (
     HangupPolicyConfigError,
     dump_agent_hangup_policy,
 )
+
+
+def _validate_patch_email(v):
+    # Restoration verifies the row and original value before a legacy field
+    # can retain a signed URL fragment that is not a valid email literal.
+    from services.yaml_secrets import has_markers
+    return v if isinstance(v, str) and has_markers(v) else _validate_optional_email(v)
 
 
 def _validate_optional_email(v):
@@ -69,7 +80,14 @@ def _store_for_agent_write() -> AgentsStore:
         )
     return store
 
-class AgentIn(BaseModel):
+class AgentAppearance(BaseModel):
+    avatar_preset: Literal["male", "female"] | None = None
+    avatar_image: str | None = None
+
+    _check_avatar = field_validator("avatar_image")(normalize_avatar)
+
+
+class AgentIn(AgentAppearance):
     display_name: str
     provider: str | None = None
     prompt: str
@@ -109,7 +127,11 @@ class AgentIn(BaseModel):
         except HangupPolicyConfigError as exc:
             raise ValueError(str(exc)) from exc
 
-class AgentPatch(BaseModel):
+class AgentPatch(AgentAppearance):
+    # Reject undeclared keys so an unsupported or read-only field name fails
+    # with 422 instead of being dropped.
+    model_config = ConfigDict(extra="forbid")
+
     display_name: str | None = None
     provider: str | None = None
     prompt: str | None = None
@@ -131,11 +153,21 @@ class AgentPatch(BaseModel):
     is_active: bool | None = None
 
     _check_emails = field_validator("email_recipient", "email_from")(
-        _validate_optional_email)
+        _validate_patch_email)
+
+    @field_validator("display_name", "prompt")
+    @classmethod
+    def _reject_null_required(cls, value, info):
+        """Reject an explicit null for a NOT NULL column, since omitting the field leaves it unchanged."""
+        if value is None:
+            raise ValueError(f"{info.field_name} cannot be null. Omit the field to leave it unchanged.")
+        return value
 
     @field_validator("tool_configs_json")
     @classmethod
     def _check_tool_configs(cls, value):
+        if is_opaque_marker(value):
+            return value  # The writer verifies this marker against the existing row.
         try:
             return dump_agent_tool_configs(value)
         except ToolConfigPolicyError as exc:
@@ -144,6 +176,8 @@ class AgentPatch(BaseModel):
     @field_validator("hangup_policy_json")
     @classmethod
     def _check_hangup_policy(cls, value):
+        if is_opaque_marker(value):
+            return value
         try:
             return dump_agent_hangup_policy(value)
         except HangupPolicyConfigError as exc:
@@ -154,6 +188,13 @@ class AgentOut(BaseModel):
     as a response_model never drops a field (wire-compatible with the raw rows we
     returned before). The is_* flags stay int 0/1 — existing consumers depend on that
     shape, so they are NOT coerced to bool."""
+    @model_validator(mode="before")
+    @classmethod
+    def _public_settings(cls, value):
+        return public_agent_row(value) if isinstance(value, dict) else value
+
+    avatar_preset: str | None = None
+    avatar_image: str | None = None
     id: str
     slug: str
     display_name: str
@@ -449,20 +490,90 @@ def _engine_ok(provider, extra_json) -> bool:
         extra = {}
     return bool(isinstance(extra, dict) and str(extra.get("pipeline") or "").strip())
 
+
+def _validate_agent_inactivity(data: dict) -> None:
+    """Validate restored values and the same resource scope used by new calls."""
+    from src.core.no_input_fallback import validate_fallback_policy, fallback_destination
+    from src.tools.runtime_config import resolve_agent_tool_config
+    from services.onboarding import effective_config
+    try:
+        extra = json.loads(data.get("extra_json") or "{}")
+    except (ValueError, TypeError):
+        return  # Preserve existing opaque/legacy JSON behavior.
+    raw = extra.get("no_input") if isinstance(extra, dict) else None
+    if not isinstance(raw, dict) or not {"timeout_action", "fallback_destination", "transfer_message"}.intersection(raw):
+        return
+    try:
+        validate_fallback_policy(raw)
+        if raw.get("timeout_action") == "transfer":
+            config = resolve_agent_tool_config(effective_config(), data.get("tool_configs_json")).config
+            fallback_destination(config, raw["fallback_destination"].strip())
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(422, "Invalid inactivity fallback: choose an available destination within this Agent's transfer scope and a valid message") from None
+
+def _validate_agent_completion(data: dict, previous: dict | None = None) -> None:
+    from src.tools.runtime_config import normalize_agent_tool_configs, resolve_agent_tool_config
+    from services.onboarding import effective_config
+    try:
+        raw = json.loads(data.get("tool_configs_json") or "{}")
+    except (ValueError, TypeError):
+        return  # Already-restored opaque historical policies must round-trip.
+    if not isinstance(raw, dict) or "hangup_call" not in raw:
+        return
+    if previous is not None:
+        try:
+            old = json.loads(previous.get("tool_configs_json") or "{}")
+            if isinstance(old, dict) and old.get("hangup_call") == raw["hangup_call"]:
+                return  # Preserve unchanged stale selections; runtime remains fail closed.
+        except (ValueError, TypeError):
+            pass
+    try:
+        policies = normalize_agent_tool_configs(raw)
+        policy = policies.get("hangup_call") or {}
+        if not policy:
+            return
+        config = resolve_agent_tool_config(effective_config(), data.get("tool_configs_json")).config
+        effective = config["tools"]["hangup_call"]["completion"]
+        requested = policy.get("default_next_step", "hangup")
+        if requested != "hangup" and requested != effective["default_next_step"]:
+            raise ValueError("Default must be an approved, scoped destination without an opt-in requirement")
+        if set(policy.get("destination_keys", [])) - set(effective["destination_keys"]):
+            raise ValueError("Completion destinations must be globally approved and inside the Agent transfer scope")
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(422, str(exc)) from None
+
 @router.post("/agents", status_code=201, response_model=AgentOut)
 def create_agent(body: AgentIn, request: Request):
-    data = body.model_dump()
+    try:
+        data = restore_agent_fields(body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not _engine_ok(data.get("provider"), data.get("extra_json")):
         raise HTTPException(422, "agent must have a provider or a pipeline")
+    _validate_agent_inactivity(data)
+    _validate_agent_completion(data)
     data["provider"] = (data.get("provider") or "").strip()
     try:
         return _store_for_agent_write().create(**data)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
 
-@router.patch("/agents/{slug}", response_model=AgentOut)
 def patch_agent(slug: str, body: AgentPatch):
     store = _store_for_agent_write()
+    with store.conn:
+        store.conn.execute("BEGIN IMMEDIATE")
+        return _apply_agent_patch(store, slug, body)
+
+
+# Registered with PrivateInputRoute so a request validation error keeps the field
+# location and error type but does not echo the submitted value back to the client.
+router.add_api_route(
+    "/agents/{slug}", patch_agent, methods=["PATCH"], response_model=AgentOut,
+    route_class_override=PrivateInputRoute,
+)
+
+
+def _apply_agent_patch(store, slug, body):
     existing = store.get_by_slug(slug)
     if not existing:
         raise HTTPException(404, "agent not found")
@@ -470,7 +581,16 @@ def patch_agent(slug: str, body: AgentPatch):
     # nulls — sending tools_json/extra_json/mcp_json=null must clear the column, so
     # the engine doesn't keep serving stale config (e.g. an old pipeline after the
     # agent is switched to a provider). Unsent fields are left untouched.
-    fields = body.model_dump(exclude_unset=True)
+    try:
+        fields = restore_agent_fields(body.model_dump(exclude_unset=True), existing)
+        for key in ("email_recipient", "email_from"):
+            if key in fields and fields[key] != existing.get(key):
+                try:
+                    _validate_optional_email(fields[key])
+                except ValueError:
+                    raise ValueError("Invalid agent email address") from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if "provider" in fields or "extra_json" in fields:
         eff_provider = fields.get("provider", existing.get("provider"))
         eff_extra = fields.get("extra_json", existing.get("extra_json"))
@@ -478,11 +598,19 @@ def patch_agent(slug: str, body: AgentPatch):
             raise HTTPException(422, "agent must have a provider or a pipeline")
     if "provider" in fields:
         fields["provider"] = (fields["provider"] or "").strip()
-    if "is_active" in fields:
-        promoted = store.set_active(slug, fields.pop("is_active"))
-        if promoted:                       # A4: surface promotion to the UI
-            store.update(promoted, notes=None)  # no-op write keeps updated_at honest
-    return store.update(slug, **fields) if fields else store.get_by_slug(slug)
+    if "extra_json" in fields or "tool_configs_json" in fields:
+        _validate_agent_inactivity({**existing, **fields})
+        _validate_agent_completion({**existing, **fields}, existing)
+    # Write restored fields while the connection still holds its initial lock.
+    # AgentsStore's public mutators commit their own transactions.
+    active = fields.pop("is_active", None)
+    row = store.update(slug, **fields) if fields else existing
+    if active is not None:
+        promoted = store.set_active(slug, active)
+        if promoted:
+            store.update(promoted, notes=None)
+        row = store.get_by_slug(slug)
+    return row
 
 @router.post("/agents/{slug}/default", response_model=AgentOut)
 def set_default(slug: str):
@@ -550,17 +678,19 @@ def dialplan(slug: str):
     row = _store().get_by_slug(slug)
     if not row:
         raise HTTPException(404)
-    ext = row["extension"] or "XXXX"
-    safe_name = (row['display_name'] or "").replace('\n', ' ').replace('\r', '')
-    text = (
-        f"; AVA agent: {safe_name} — paste into extensions_custom.conf\n"
-        f"[from-internal-custom]\n"
-        f"exten => {ext},1,NoOp(AVA agent {slug})\n"
-        f" same => n,Set(AI_AGENT={slug})\n"
-        f" same => n,Stasis({STASIS_APP})\n"
-        f" same => n,Hangup()\n"
-        f"; AI_CONTEXT={slug} is a deprecated compatibility alias; use AI_AGENT\n")
-    return {"dialplan": text, "extension": ext, "stasis_app": STASIS_APP}
+    if not row.get("is_active"):
+        raise HTTPException(409, "Activate this Agent before routing calls to it")
+    from services.onboarding import effective_config
+    from services.dialplan import agent_dialplan, stasis_app
+    ext = row["extension"] or "s"
+    context = "from-internal-custom" if row["extension"] else f"from-ai-agent-{slug}"
+    try:
+        app = stasis_app(effective_config())
+        text = agent_dialplan(slug, app, context=context, extension=ext)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"dialplan": text, "extension": ext, "stasis_app": app}
+
 
 @router.get("/agents-migration/status")
 def migration_status(request: Request):

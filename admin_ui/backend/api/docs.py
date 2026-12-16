@@ -20,6 +20,14 @@ DOC_CATEGORIES = {
             {"file": "FreePBX-Integration-Guide.md", "title": "FreePBX Integration", "description": "Dialplan and queue configuration"},
             {"file": "Configuration-Reference.md", "title": "Configuration Reference", "description": "All YAML settings explained"},
             {"file": "TOOL_CALLING_GUIDE.md", "title": "Tool Calling Guide", "description": "AI-powered actions and integrations"},
+            {"file": "HTTP-Tool-Templates.md", "title": "HTTP Tool Templates", "description": "Phase-aware validation, synthetic previews and transcripts"},
+            {"file": "Pushover.md", "title": "Pushover Tool", "description": "Named notifications, recipients/groups, summaries and testing"},
+            {"file": "Appointment-booking-providers.md", "title": "Appointment Booking Providers", "description": "Self-hosted MCP booking and optional provider adapters"},
+            {"file": "Calendly-calendar-tool.md", "title": "Optional Calendly Adapter", "description": "Paid-provider booking, confirmation and uncertain outcomes"},
+            {"file": "In-Call-Summaries.md", "title": "In-call Summaries", "description": "Generated summaries for supported tools"},
+            {"file": "AGENTS.md", "title": "Agents", "description": "Agent workspace, permissions and appearance"},
+            {"file": "ARI-Endpoint-Discovery.md", "title": "ARI Endpoint Discovery", "description": "Discover and review transfer destinations"},
+            {"file": "Microsoft-teams-verification.md", "title": "Microsoft Teams Verification", "description": "Opt-in setup and verification boundaries"},
             {"file": "TROUBLESHOOTING_GUIDE.md", "title": "Troubleshooting", "description": "Common issues and solutions"},
         ]
     },
@@ -28,9 +36,10 @@ DOC_CATEGORIES = {
         "icon": "🔌",
         "description": "Configure AI service providers",
         "docs": [
-            {"file": "Provider-OpenAI-Setup.md", "title": "OpenAI Realtime", "description": "GPT-4o Realtime integration"},
+            {"file": "Provider-Catalog-Updates.md", "title": "Provider Catalog Updates", "description": "Model/voice compatibility, migration and qualification limits"},
+            {"file": "Provider-OpenAI-Setup.md", "title": "OpenAI Realtime", "description": "Native realtime audio and tool setup"},
             {"file": "Provider-Deepgram-Setup.md", "title": "Deepgram", "description": "Deepgram Voice Agent setup"},
-            {"file": "Provider-Google-Setup.md", "title": "Google Live", "description": "Google Cloud Speech integration"},
+            {"file": "Provider-Google-Setup.md", "title": "Google Live", "description": "Gemini Live and Vertex AI setup"},
             {"file": "Provider-ElevenLabs-Setup.md", "title": "ElevenLabs", "description": "Premium voice synthesis"},
         ]
     },
@@ -43,7 +52,11 @@ DOC_CATEGORIES = {
             {"file": "MONITORING_GUIDE.md", "title": "Monitoring Guide", "description": "Prometheus + Grafana setup"},
             {"file": "HARDWARE_REQUIREMENTS.md", "title": "Hardware Requirements", "description": "CPU, RAM, and GPU specs"},
             {"file": "LOCAL_PROFILES.md", "title": "Local Profiles", "description": "Recommended local model configs"},
+            {"file": "OpenAI-Compatible-Transcription.md", "title": "Local Transcription API", "description": "Authenticated uploads, backend limits and live-call priority"},
             {"file": "OUTBOUND_CALLING.md", "title": "Outbound Calling", "description": "Scheduled campaigns and voicemail"},
+            {"file": "MIGRATION.md", "title": "Migration Guide", "description": "Release upgrade and rollback boundaries"},
+            {"file": "INTEGRATION_BACKUPS.md", "title": "Integration Backups", "description": "Private credentials and SQLite journal recovery"},
+            {"file": "AGENTS_EXPERIENCE_ROLLOUT.md", "title": "Agents Experience Rollout", "description": "Workspace rollout, compatibility and rollback"},
         ]
     },
     "developer": {

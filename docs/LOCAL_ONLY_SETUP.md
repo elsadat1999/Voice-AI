@@ -8,7 +8,30 @@ This is the **canonical guide** for all local deployment topologies:
 - [GPU (same machine)](#topology-2-gpu-same-machine) — Asterisk + AI engine + GPU inference on one box
 - [Split-Server (remote GPU)](#topology-3-split-server-remote-gpu) — PBX on one machine, GPU inference on another
 
+### CPU image security updates
+
+Rebuild installed CPU Local AI images with their original backend flags. Both
+stages install `libzstd1` and require `1.5.7+dfsg-1+deb13u1` or later to
+address an information disclosure in Zstandard decompression.
+[Debian advisory for CVE-2026-124851](https://security-tracker.debian.org/tracker/CVE-2026-124851)
+
+Both stages also require `libc6` and `libc-bin` at `2.41-12+deb13u5` or later.
+These checks apply with cached base images and with native-build backends
+disabled. If the build reports an older package, check that the configured
+Trixie security mirror is up to date, then rebuild. Preserve model volumes and
+configuration, build the replacement before recreation, drain calls, and keep
+unused services stopped.
+
+These package floors apply to the Debian Trixie CPU image. The Ubuntu CUDA
+image, Bookworm services and Python dependencies have separate security
+updates and validation.
+
 ## Overview
+
+For authenticated batch uploads using your installed local STT backend, see the
+[OpenAI-compatible transcription API](OpenAI-Compatible-Transcription.md).
+It has no cloud fallback or transcription UI; live calls take priority over its
+single isolated batch worker. Preserve backend profiles/models during upgrades.
 
 A fully local deployment uses:
 - **STT**: Faster Whisper (recommended with GPU), Vosk, or Sherpa-ONNX
@@ -150,6 +173,44 @@ LOCAL_WS_URL=ws://127.0.0.1:8765
 
 The GPU compose file (`docker-compose.gpu.yml`) builds a CUDA-enabled `local_ai_server` image using `Dockerfile.gpu`:
 
+The GPU image packages Python 3.11.15 in both build and runtime stages because
+WebSockets 17.4 requires Python 3.11 or newer. It retains CUDA 12.4.1/cuDNN and
+does not use Ubuntu 22.04's Python 3.10. A digest-pinned uv bootstrap downloads
+the managed interpreter during the build; the runtime contains the interpreter
+and venv at the same paths, without requiring uv or host Python. Both stages
+point Python TLS at Ubuntu's maintained CA bundle. Native GPU
+inference still requires the NVIDIA driver/toolkit and separate hardware testing.
+
+<a id="v774-dependency-and-gpu-compatibility"></a>
+
+#### v7.7.5 dependency and GPU compatibility
+
+The dependency set introduced in v7.7.4 remains in v7.7.5. Rebuild installed
+Local AI images with the original backend flags when upgrading from an older image to receive
+Torch 2.13.0, TorchAudio 2.11.0, Transformers 5.10.1 and Hugging Face Hub 1.27.0.
+Both Dockerfiles constrain optional installs to the shared pins. MeloTTS includes
+SoXR for its BERT path, and the existing T-one source revision is adapted to Hub
+1.x. Faster-Whisper can reuse its persistent model cache after an HTTPX proxy
+connection failure; a missing cache still needs model access.
+
+Locally stored Kokoro models select CUDA when available and CPU otherwise. If
+moving the model to CUDA fails, initialization logs a warning and retries on CPU
+so limited VRAM or an unusable CUDA runtime can retain speech output. The chosen
+device is logged; real-GPU inference and call latency still require hardware checks.
+
+Torch and TorchAudio in the CUDA image use official CUDA 12.6 (`cu126`) wheels;
+the image base remains CUDA 12.4.1/cuDNN and managed Python 3.11.15. Hosted GPU
+packaging checks cover installed versions, imports, cuDNN loading, resampling
+and llama.cpp linkage on a CPU runner. They do not establish physical-GPU
+inference or compatibility with every installed NVIDIA driver. Preserve your
+previous image/model set and qualify the selected hardware/backends before
+rollout. The [v7.7.5 matrix](baselines/golden/v7.7.5-validation-matrix.md) records
+existing evidence and the maintainer's waiver of additional deployment, runtime,
+live-call and upgrade testing only. Required CI, image and security checks remain
+mandatory publication gates; this waiver does not satisfy or waive them.
+Only load trusted model artifacts; the dependency update does not make arbitrary
+model code or pickle files safe.
+
 > AVA's supported GPU image is NVIDIA CUDA-only. AMD/ROCm and Apple Metal are
 > not currently implemented by the Docker deployment path; those hosts must use
 > CPU mode unless they maintain a custom inference server.
@@ -196,6 +257,13 @@ PBX + `ai_engine` on Machine A, `local_ai_server` on Machine B (GPU box).
 This is common for production: a small VPS runs Asterisk/ai_engine, and a beefy box (or cloud GPU) handles inference.
 
 ### Machine B (GPU Server) — local_ai_server only
+
+Before updating or rolling back this host, pause new calls and drain active calls
+on every engine that uses it. No local `ai_engine` exists to verify remote call
+state, so the updater refuses Local AI runtime changes unless the operator has
+verified that drain and explicitly sets `AAVA_UPDATE_FORCE_ACTIVE_CALLS=true`.
+An image-only build does not recreate the service. See the
+[upgrade recovery procedure](CLI_TOOLS_GUIDE.md#interrupted-docker-builds-and-same-version-recovery).
 
 ```bash
 git clone https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk.git
@@ -291,7 +359,12 @@ python3 scripts/check_local_server.py --local
 python3 scripts/check_local_server.py --remote <gpu-ip>
 ```
 
-See [CLI Tools Guide](CLI_TOOLS_GUIDE.md#agent-check---local--agent-check---remote) for full flag reference.
+See [CLI Tools Guide](CLI_TOOLS_GUIDE.md#local-ai-server-round-trip) for full flag reference.
+
+The Admin UI connects directly to the configured Local AI WebSocket URL, including
+remote URLs. It ignores environment and system proxy settings for these connections,
+preserving the behavior used before WebSockets 17. Other HTTP clients retain their
+existing proxy behavior.
 
 ### Manual Verification (advanced)
 
@@ -581,6 +654,20 @@ Models are **not bundled** in Docker images. Download them via:
   - `SHERPA_OFFLINE_PREROLL_MS=350`
   - `SHERPA_OFFLINE_DEBUG_SEGMENTS=true` for targeted diagnostics only
 - See [Sherpa-ONNX Models](https://github.com/k2-fsa/sherpa-onnx/releases)
+
+<a id="sherpa-onnx-offline-sensevoice-vad-gated-multilingual"></a>
+
+**Sherpa-ONNX Offline SenseVoice** (VAD-gated, multilingual):
+- `sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17` (~155 MB, original SenseVoiceSmall export; Chinese, English, Japanese, Korean, Cantonese)
+- Use with `SHERPA_MODEL_TYPE=offline`; no extra dependencies beyond the bundled `sherpa-onnx`
+- SenseVoice is detected automatically when the model directory contains `model.onnx` or `model.int8.onnx` plus `tokens.txt` (no `encoder*.onnx`)
+- `SHERPA_SENSE_VOICE_LANGUAGE=auto` (or `zh`, `en`, `ja`, `ko`, `yue` to pin a language)
+- `SHERPA_SENSE_VOICE_USE_ITN=true` adds punctuation and digit formatting (the Cantonese fine-tuned `...-int8-2025-09-09` export also loads, but does not produce punctuation)
+- Emotion and audio-event tags are not added to transcripts; they are logged at debug level
+- The same VAD tuning knobs as the offline transducer apply. Offline initialization requires a Silero VAD file at `SHERPA_VAD_MODEL_PATH`. When unset, the server uses `/app/models/vad/silero_vad.onnx` and downloads it if missing. Manual installs outside `/app` should set an existing VAD file path or make the default location writable; download or file-creation failure prevents initialization.
+- Language and punctuation can also be changed from the Models page, Environment page or Health widget; the status panel shows the effective values. The Local Provider editor links to these global controls. Saving a provider does not apply them.
+- A directory with both `encoder*.onnx` and `model.onnx` loads as a transducer (a warning names the ignored file). A `model.onnx` without SenseVoice metadata is rejected at startup with the missing keys listed
+- Each decoded segment logs `call_id`, `audio_ms`, `decode_ms` and the real-time factor at INFO level
 
 **T-one** (Russian telephony streaming CTC):
 - Requires rebuild: `docker compose build --build-arg INCLUDE_TONE=true local_ai_server`

@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import { modelIds, providerVoices } from '../../../config/providerCatalog';
+import React, { useState, useEffect, useRef } from 'react';
 import { toast } from 'sonner';
 import { Plus, Trash2, AlertTriangle } from 'lucide-react';
 import HelpTooltip from '../../ui/HelpTooltip';
@@ -49,116 +50,83 @@ const getManagedSubtypeKeys = (subtype?: ProviderSubtype) =>
 
 const PROVIDER_OPTIONS: Record<string, Record<string, string[]>> = {
     deepgram: {
-        model: ['nova-3', 'nova-2', 'nova-2-general', 'nova-2-meeting', 'enhanced', 'base', 'flux-general-en', 'flux-general-multi'],
-        stt_model: ['nova-3', 'nova-2', 'nova-2-general', 'nova-2-meeting', 'enhanced', 'base', 'flux-general-en', 'flux-general-multi'],
-        tts_model: ['aura-asteria-en', 'aura-luna-en', 'aura-orion-en', 'aura-arcas-en', 'aura-perseus-en', 'aura-angus-en', 'aura-orpheus-en', 'aura-helios-en', 'aura-zeus-en'],
+        model: [...modelIds('deepgram', 'stt'), ...modelIds('deepgram', 'flux_stt')],
+        stt_model: [...modelIds('deepgram', 'stt'), ...modelIds('deepgram', 'flux_stt')],
+        tts_model: [...providerVoices('deepgram', 'tts'), ...providerVoices('deepgram', 'flux_tts')].map(voice => voice.id),
     },
     openai: {
-        model: ['gpt-4o', 'gpt-4o-mini'],
-        llm_model: ['gpt-4o', 'gpt-4o-mini'],
-        // STT models per OpenAI Speech-to-Text guide.
-        stt_model: [
-            'whisper-1',
-            'gpt-4o-mini-transcribe',
-            'gpt-4o-mini-transcribe-2025-12-15',
-            'gpt-4o-transcribe',
-            'gpt-4o-transcribe-diarize',
-        ],
-        tts_model: ['gpt-4o-mini-tts', 'gpt-4o-mini-tts-2025-12-15', 'tts-1', 'tts-1-hd'],
-        // OpenAI audio.speech voices (validated by API). Keep this aligned with engine validation.
-        voice: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'],
-        tts_voice: ['alloy', 'ash', 'ballad', 'coral', 'echo', 'fable', 'nova', 'onyx', 'sage', 'shimmer', 'verse', 'marin', 'cedar'],
-        response_format: ['wav', 'pcm'],
+        model: modelIds('openai', 'llm'), llm_model: modelIds('openai', 'llm'),
+        chat_model: modelIds('openai', 'llm'), stt_model: modelIds('openai', 'stt'), tts_model: modelIds('openai', 'tts'),
+        voice: providerVoices('openai', 'tts').map(voice => voice.id), tts_voice: providerVoices('openai', 'tts').map(voice => voice.id), response_format: ['wav', 'pcm'],
     },
     groq: {
-        stt_model: ['whisper-large-v3-turbo', 'whisper-large-v3'],
-        response_format: ['json', 'verbose_json', 'text', 'wav'],
-        tts_model: ['canopylabs/orpheus-v1-english', 'canopylabs/orpheus-arabic-saudi'],
-        voice: ['autumn', 'diana', 'hannah', 'austin', 'daniel', 'troy', 'fahad', 'sultan', 'lulwa', 'noura'],
+        stt_model: modelIds('groq', 'stt'), tts_model: modelIds('groq', 'tts'),
+        voice: providerVoices('groq', 'tts').map(voice => voice.id), response_format: ['json', 'verbose_json', 'text', 'wav'],
     },
-    openai_realtime: {
-        // Current GA Realtime models (verified against OpenAI's official docs on
-        // 2026-05-25). Preview models (gpt-4o-realtime-preview-*) were removed
-        // on 2026-05-07 and the Beta Realtime API was sunset on 2026-05-12.
-        model: ['gpt-realtime', 'gpt-realtime-1.5', 'gpt-realtime-2', 'gpt-realtime-mini'],
-        // 10-voice Realtime API catalog. cedar + marin added 2026-05-14.
-        voice: ['alloy', 'ash', 'ballad', 'cedar', 'coral', 'echo', 'marin', 'sage', 'shimmer', 'verse'],
-    },
-    google_live: {
-        model: GOOGLE_LIVE_SUGGESTED_MODELS,
-        llm_model: GOOGLE_LIVE_SUGGESTED_MODELS,
-        tts_voice_name: [
-            'Achernar', 'Achird', 'Algenib', 'Algieba', 'Alnilam', 'Aoede', 'Autonoe',
-            'Callirrhoe', 'Charon', 'Despina', 'Enceladus', 'Erinome', 'Fenrir', 'Gacrux',
-            'Iapetus', 'Kore', 'Laomedeia', 'Leda', 'Orus', 'Puck', 'Pulcherrima',
-            'Rasalgethi', 'Sadachbia', 'Sadaltager', 'Schedar', 'Sulafat', 'Umbriel',
-            'Vindemiatrix', 'Zephyr', 'Zubenelgenubi',
-        ],
-    },
+    openai_realtime: { model: modelIds('openai_realtime', 'realtime'), voice: providerVoices('openai_realtime', 'realtime').map(voice => voice.id) },
+    google_live: { model: GOOGLE_LIVE_SUGGESTED_MODELS, llm_model: GOOGLE_LIVE_SUGGESTED_MODELS, tts_voice_name: providerVoices('google_live', 'live').map(voice => voice.id) },
     minimax: {
-        chat_model: ['MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
-        model: ['MiniMax-M3', 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed'],
-    },
-    minimax: {
-        chat_model: ['MiniMax-M2.7', 'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed'],
-        model: ['MiniMax-M2.7', 'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed'],
+        chat_model: Array.from(new Set([...modelIds('minimax', 'llm'), 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed'])),
+        model: Array.from(new Set([...modelIds('minimax', 'llm'), 'MiniMax-M2.7', 'MiniMax-M2.7-highspeed', 'MiniMax-M2.5', 'MiniMax-M2.5-highspeed'])),
     },
 };
 
+const initialCustomFields = (config: GenericProviderFormProps['config'], isNew?: boolean) => {
+    const managed = getManagedSubtypeKeys(inferSubtype(config));
+    const fields = Object.entries(config)
+        .filter(([key, value]) => !CORE_CONFIG_KEYS.includes(key) && !managed.has(key) && typeof value !== 'object')
+        .map(([key, value]) => ({ key, value: String(value) }));
+    if (config.type === 'full') {
+        // Match the one-time full-agent normalization below before the first edit.
+        const continuous = fields.find(field => field.key === 'continuous_input');
+        if (continuous) continuous.value = 'true';
+        else fields.push({ key: 'continuous_input', value: 'true' });
+    } else if (isNew && !config.type && !fields.some(field => field.key === 'continuous_input')) {
+        fields.push({ key: 'continuous_input', value: 'true' });
+    }
+    return fields;
+};
+
 const GenericProviderForm: React.FC<GenericProviderFormProps> = ({ config, onChange, isNew }) => {
-    const [customFields, setCustomFields] = useState<{ key: string; value: string }[]>([]);
-    const [nameLocked, setNameLocked] = useState<boolean>(false);
-    const [selectedSubtype, setSelectedSubtype] = useState<ProviderSubtype | undefined>(undefined);
-
-    // On mount or when config changes, try to infer the subtype from existing config
-    useEffect(() => {
-        if (!selectedSubtype) {
-            const inferred = inferSubtype(config);
-            if (inferred) setSelectedSubtype(inferred);
-        }
-    }, [config.type, config.capabilities]);
-
-    // Initialize custom fields from config on mount
-    useEffect(() => {
-        const initialFields: { key: string; value: string }[] = [];
-        const managedSubtypeKeys = getManagedSubtypeKeys(inferSubtype(config));
-
-        Object.entries(config).forEach(([key, value]) => {
-            if (!CORE_CONFIG_KEYS.includes(key) && !managedSubtypeKeys.has(key) && typeof value !== 'object') {
-                initialFields.push({ key, value: String(value) });
-            }
-        });
-
-        if (isNew && (config.type === 'full' || !config.type) && !initialFields.some(f => f.key === 'continuous_input')) {
-            initialFields.push({ key: 'continuous_input', value: 'true' });
-        }
-
-        setCustomFields(initialFields);
-        // Lock name for existing modular providers
-        if (!isNew && config.capabilities && config.capabilities.length === 1 && (config.type || 'modular') !== 'full') {
-            setNameLocked(true);
-        }
-    }, []); // Run once on mount
+    const [customFields, setCustomFields] = useState(() => initialCustomFields(config, isNew));
+    const capability = config.type !== 'full' && config.capabilities?.length === 1
+        ? config.capabilities[0] as SubtypeCapability : undefined;
+    // An explicit choice matters for subtypes sharing a YAML type (e.g. DeepSeek
+    // and OpenAI). It belongs only to the current capability/type, not the form.
+    const [subtypeChoice, setSubtypeChoice] = useState<{
+        capability: SubtypeCapability | undefined; type: string; subtype?: ProviderSubtype;
+    } | null>(null);
+    const selectedSubtype = subtypeChoice && subtypeChoice.capability === capability && subtypeChoice.type === config.type
+        ? subtypeChoice.subtype : inferSubtype(config);
+    const [newNameLocked, setNewNameLocked] = useState(false);
+    const nameLocked = capability !== undefined && (!isNew || newNameLocked);
+    const setSelectedSubtype = (subtype?: ProviderSubtype) => {
+        setSubtypeChoice({ capability, type: subtype?.yamlType ?? config.type, subtype });
+    };
 
     // A provider-specific field has one owner: the structured subtype form.
-    // Remove any stale generic copy when an existing provider is inferred or
-    // the operator selects a subtype, so it cannot overwrite the value above.
     useEffect(() => {
         if (!selectedSubtype) return;
         const managedSubtypeKeys = getManagedSubtypeKeys(selectedSubtype);
         setCustomFields(fields => fields.filter(field => !managedSubtypeKeys.has(field.key)));
     }, [selectedSubtype]);
 
+    const initializedFull = useRef(false);
     useEffect(() => {
-        // Lock name when a modular capability is present (only after save/initial load)
-        if (!isNew && (config.type || 'modular') !== 'full' && Array.isArray(config.capabilities) && config.capabilities.length === 1) {
-            setNameLocked(true);
+        if (config.type !== 'full') {
+            initializedFull.current = false;
+            return;
         }
-        // Ensure full agents always carry continuous_input: true (as config hint, shown in fields section)
-        if ((config.type || '') === 'full' && config.continuous_input !== true) {
-            updateConfig({ continuous_input: true });
+        if (initializedFull.current) return;
+        initializedFull.current = true;
+        setCustomFields(fields => fields.some(field => field.key === 'continuous_input')
+            ? fields.map(field => field.key === 'continuous_input' ? { ...field, value: 'true' } : field)
+            : [...fields, { key: 'continuous_input', value: 'true' }]);
+        if (config.continuous_input !== true) {
+            // Preserve all existing settings; initialization is not a user edit.
+            onChange({ ...config, continuous_input: true });
         }
-    }, [config.type, config.capabilities]);
+    }, [config, onChange]);
 
     const getBaseConfig = () => {
         const activeSubtype = selectedSubtype ?? inferSubtype(config);
@@ -192,20 +160,22 @@ const GenericProviderForm: React.FC<GenericProviderFormProps> = ({ config, onCha
     };
 
     const handleTypeChange = (type: string) => {
+        setSubtypeChoice(null);
+        setNewNameLocked(false);
         const updates: any = { type };
         let newFields = [...customFields];
 
         if (type === 'full') {
             updates.capabilities = ['stt', 'llm', 'tts'];
+            updates.continuous_input = true;
+            newFields = newFields.map(field => field.key === 'continuous_input' ? { ...field, value: 'true' } : field);
             if (!newFields.some(f => f.key === 'continuous_input')) {
                 newFields.unshift({ key: 'continuous_input', value: 'true' });
             }
-            setNameLocked(false);
         } else {
             updates.capabilities = [];
             // remove continuous_input from custom fields for modular
             newFields = newFields.filter(f => f.key !== 'continuous_input');
-            setNameLocked(false);
         }
 
         setCustomFields(newFields);
@@ -228,7 +198,8 @@ const GenericProviderForm: React.FC<GenericProviderFormProps> = ({ config, onCha
         const normalized = ensureModularKey(base || config.name || '', cap);
         updates.name = normalized;
         // Lock name once a capability is chosen (still allow programmatic suffix swap)
-        setNameLocked(true);
+        setSubtypeChoice(null);
+        setNewNameLocked(true);
         updateConfig(updates);
     };
 
@@ -249,17 +220,23 @@ const GenericProviderForm: React.FC<GenericProviderFormProps> = ({ config, onCha
                 defaults[f.key] = f.default;
             }
         });
+        const previousSubtype = selectedSubtype ?? inferSubtype(config);
+        if (cap === 'stt' && ['deepgram', 'deepgram_flux'].includes(subtype.id)
+            && previousSubtype && ['deepgram', 'deepgram_flux'].includes(previousSubtype.id)
+            && previousSubtype.id !== subtype.id) {
+            defaults.model = subtype.fields.find(field => field.key === 'model')?.default;
+        }
         const managedSubtypeKeys = getManagedSubtypeKeys(subtype);
         const additionalFields = customFields.filter(field => !managedSubtypeKeys.has(field.key));
         setCustomFields(additionalFields);
         updateConfig(defaults, additionalFields);
     };
 
-    const handleSubtypeFieldChange = (key: string, value: any) => {
-        setCustomFields(fields => fields.filter(field => field.key !== key));
+    const handleSubtypeFieldChange = (key: string, value: any, related?: Record<string, any>) => {
+        setCustomFields(fields => fields.filter(field => field.key !== key && !Object.prototype.hasOwnProperty.call(related ?? {}, field.key)));
         // Directly merge into config without going through getBaseConfig()
         // which strips subtype-specific keys like chat_base_url, chat_model, etc.
-        const updated = { ...config, [key]: value };
+        const updated = { ...config, [key]: value, ...related };
         onChange(updated);
     };
 
@@ -492,13 +469,13 @@ const GenericProviderForm: React.FC<GenericProviderFormProps> = ({ config, onCha
                                     config={config}
                                     onChange={handleSubtypeFieldChange}
                                 />
-                                {cap === 'llm' && ['openai', 'google', 'telnyx', 'telenyx', 'minimax'].includes(selectedSubtype.yamlType) && (
+                                {((cap === 'llm' && ['openai', 'google', 'telnyx', 'telenyx', 'minimax'].includes(selectedSubtype.yamlType)) || (cap === 'stt' && ['deepgram', 'deepgram_flux', 'google'].includes(selectedSubtype.id))) && (
                                     <ProviderCredentialsCard
                                         providerKey={isNew ? undefined : config.name}
                                         credentialType="api-key"
                                         label={`${selectedSubtype.label} API Key`}
                                         placeholder="Paste provider API key"
-                                        envVarFallback={`${String(config.name || selectedSubtype.yamlType).replace(/_llm$/i, '').toUpperCase()}_API_KEY`}
+                                        envVarFallback={cap === 'stt' ? `${selectedSubtype.yamlType.toUpperCase()}_API_KEY` : `${String(config.name || selectedSubtype.yamlType).replace(/_llm$/i, '').toUpperCase()}_API_KEY`}
                                         inlineValue={
                                             config.api_key ||
                                             (config.api_key_env

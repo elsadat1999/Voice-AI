@@ -9,9 +9,10 @@ NotImplementedError when invoked. Phase 4 will replace these placeholders.
 
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib.parse import urlparse
 
 from ..config import (
@@ -30,6 +31,7 @@ from ..config import (
     MiniMaxLLMProviderConfig,
     OpenAIProviderConfig,
     TelnyxLLMProviderConfig,
+    provider_settings_payload,
 )
 from ..logging_config import get_logger
 from ..config.provider_instances import resolve_secret_value
@@ -52,10 +54,15 @@ logger = get_logger(__name__)
 
 ComponentFactory = Callable[[str, Dict[str, Any]], Component]
 _PLACEHOLDER_FACTORY_ATTR = "_ava_placeholder_role"
+_ONE_SHOT_CLEANUP_STEP_TIMEOUT_SEC = 2.0
 
 
 class PipelineOrchestratorError(Exception):
     """Raised when the pipeline orchestrator cannot resolve components."""
+
+
+class PipelineSynthesisError(PipelineOrchestratorError):
+    """Raised when a one-shot TTS job is rejected or returns no audio."""
 
 
 @dataclass
@@ -192,6 +199,54 @@ def _make_placeholder_factory(role: str) -> ComponentFactory:
     return factory
 
 
+# One-shot synthesis always returns telephony audio. Adapters read the output
+# format from different option shapes: ``format`` (most adapters),
+# ``target_format`` (Google; also ElevenLabs, CambAI, Fish Audio) and the flat
+# ``target_encoding``/``target_sample_rate_hz`` (Azure, local). Set them all.
+_ONE_SHOT_TTS_ENCODING = "mulaw"
+_ONE_SHOT_TTS_SAMPLE_RATE_HZ = 8000
+
+# Runtime option names for a generic ``voice`` and ``language`` per adapter.
+# ``None`` means the adapter has no runtime option for that field.
+_TTS_VOICE_LANGUAGE_KEYS: Tuple[Tuple[type, Optional[str], Optional[str]], ...] = (
+    (GoogleTTSAdapter, "voice", "language_code"),
+    (OpenAITTSAdapter, "voice", None),
+    (GroqTTSAdapter, "voice", None),
+    (ElevenLabsTTSAdapter, "voice_id", None),
+    (CambAiTTSAdapter, "voice_id", "language"),
+    (AzureTTSAdapter, "voice_name", "language"),
+    (FishAudioTTSAdapter, "reference_id", None),
+    # Deepgram Aura voices are model ids; the request uses ``model`` first.
+    (DeepgramTTSAdapter, "model", "language"),
+)
+
+
+def _tts_voice_language_options(
+    component: Component, options: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Map a generic ``voice``/``language`` to the adapter's own option names.
+
+    Adapters not listed receive ``voice`` and ``language`` unchanged. Every
+    other key in ``options`` is ignored, so a caller cannot override the
+    forced output format.
+    """
+    source = options if isinstance(options, dict) else {}
+    voice = str(source.get("voice") or "").strip()
+    language = str(source.get("language") or "").strip()
+    voice_key: Optional[str] = "voice"
+    language_key: Optional[str] = "language"
+    for adapter_cls, mapped_voice, mapped_language in _TTS_VOICE_LANGUAGE_KEYS:
+        if isinstance(component, adapter_cls):
+            voice_key, language_key = mapped_voice, mapped_language
+            break
+    mapped: Dict[str, Any] = {}
+    if voice and voice_key:
+        mapped[voice_key] = voice
+    if language and language_key:
+        mapped[language_key] = language
+    return mapped
+
+
 def _build_default_registry() -> Dict[str, ComponentFactory]:
     registry: Dict[str, ComponentFactory] = {}
     default_providers = (
@@ -227,6 +282,7 @@ class PipelineOrchestrator:
         registry: Optional[Dict[str, ComponentFactory]] = None,
     ):
         self.config = config
+        self._injected_registry = dict(registry or {})
         self._registry: Dict[str, ComponentFactory] = dict(DEFAULT_COMPONENT_REGISTRY)
         if registry:
             self._registry.update(registry)
@@ -507,6 +563,9 @@ class PipelineOrchestrator:
                 f"Summary provider '{component_key}' did not resolve to an LLM"
             )
 
+        if isinstance(component, GoogleLLMAdapter):
+            options.update(component.summary_options(max_tokens))
+
         try:
             await component.start()
             await component.open_call(call_id, options)
@@ -523,6 +582,118 @@ class PipelineOrchestrator:
             return text.strip(), self._configured_llm_model(component_key)
         finally:
             await self._shutdown_component(component, call_id)
+
+    async def synthesize_once(
+        self,
+        component_key: str,
+        *,
+        call_id: str,
+        text: str,
+        options: Optional[Dict[str, Any]] = None,
+        timeout_sec: float,
+    ) -> bytes:
+        """Synthesize one utterance as mu-law 8 kHz with one configured TTS.
+
+        Like ``generate_once``, the job uses only the selected component's
+        provider configuration and is isolated from live call pipelines.
+        Unknown, disabled, placeholder and non-TTS components are rejected
+        instead of resolving to another provider. ``options`` may carry a
+        generic ``voice`` and ``language``, mapped to the adapter's own option
+        names. Synthesis is bounded by ``timeout_sec``. Closing and stopping
+        each have a separate bounded budget and finish before the job returns
+        or propagates cancellation. An empty result is an error.
+        """
+        try:
+            role = _extract_role(component_key)
+        except PipelineOrchestratorError:
+            role = ""
+        if role != "tts":
+            raise PipelineSynthesisError(f"TTS provider '{component_key}' is not a TTS component")
+        if self._provider_explicitly_disabled(component_key):
+            raise PipelineSynthesisError(f"TTS provider '{component_key}' is disabled")
+        try:
+            factory = self._resolve_factory(component_key)
+        except PipelineOrchestratorError:
+            factory = None
+        if factory is None or getattr(factory, _PLACEHOLDER_FACTORY_ATTR, None):
+            raise PipelineSynthesisError(
+                f"TTS provider '{component_key}' is unavailable or not configured"
+            )
+        if not str(text or "").strip():
+            raise PipelineSynthesisError("Nothing to synthesize")
+
+        timeout = max(0.1, float(timeout_sec))
+        job_options: Dict[str, Any] = {
+            "format": {"encoding": _ONE_SHOT_TTS_ENCODING, "sample_rate": _ONE_SHOT_TTS_SAMPLE_RATE_HZ},
+            "target_format": {"encoding": _ONE_SHOT_TTS_ENCODING, "sample_rate": _ONE_SHOT_TTS_SAMPLE_RATE_HZ},
+            "target_encoding": _ONE_SHOT_TTS_ENCODING,
+            "target_sample_rate_hz": _ONE_SHOT_TTS_SAMPLE_RATE_HZ,
+            # Google/OpenAI read timeout_sec, Azure/Groq request_timeout_sec,
+            # local response_timeout_sec; the others are bounded below.
+            "timeout_sec": timeout,
+            "request_timeout_sec": timeout,
+            "response_timeout_sec": timeout,
+        }
+        component = factory(component_key, dict(job_options))
+        if not isinstance(component, TTSComponent):
+            raise PipelineSynthesisError(
+                f"TTS provider '{component_key}' did not resolve to a TTS component"
+            )
+        job_options.update(_tts_voice_language_options(component, options))
+
+        async def _run() -> bytes:
+            await component.start()
+            await component.open_call(call_id, job_options)
+            chunks = []
+            async for chunk in component.synthesize(call_id, text, job_options):
+                if chunk:
+                    chunks.append(bytes(chunk))
+            return b"".join(chunks)
+
+        try:
+            audio = await asyncio.wait_for(_run(), timeout=timeout)
+        finally:
+            # Own and drain cleanup independently of the caller's cancellation.
+            # Keep a strong reference and await completion even if cancelled
+            # again; no detached cleanup tasks survive this job.
+            cleanup = asyncio.create_task(self._shutdown_one_shot_component(component, call_id))
+            cancelled = False
+            while not cleanup.done():
+                try:
+                    await asyncio.shield(cleanup)
+                except asyncio.CancelledError:
+                    cancelled = True
+            cleanup.result()
+            if cancelled:
+                raise asyncio.CancelledError
+        if not audio:
+            raise PipelineSynthesisError(f"TTS provider '{component_key}' returned no audio")
+        return audio
+
+    async def _shutdown_one_shot_component(self, component: Component, call_id: str) -> None:
+        """Close a one-shot component, logging failures by exception class only.
+
+        Provider SDK errors can carry request URLs or credentials, so unlike
+        ``_shutdown_component`` this never logs exception text or tracebacks.
+        """
+        component_key = getattr(component, "component_key", type(component).__name__)
+        for step, args in (("close_call", (call_id,)), ("stop", ())):
+            try:
+                await asyncio.wait_for(
+                    getattr(component, step)(*args), timeout=_ONE_SHOT_CLEANUP_STEP_TIMEOUT_SEC
+                )
+            except NotImplementedError:
+                pass
+            except (Exception, asyncio.CancelledError) as exc:
+                # A failed/timed-out close must never skip stop. Adapters must
+                # honor cancellation at their own cleanup deadline.
+                logger.warning(
+                    "One-shot pipeline component shutdown failed",
+                    call_id=call_id,
+                    component_key=component_key,
+                    step=step,
+                    error_type=exc.__class__.__name__,
+                )
 
     def _provider_explicitly_disabled(self, component_key: str) -> bool:
         providers = getattr(self.config, "providers", {}) or {}
@@ -897,6 +1068,130 @@ class PipelineOrchestrator:
             logger.debug("Azure TTS pipeline adapter not registered - API key unavailable or config missing")
 
 
+        # Run last: explicit speech roles override shared legacy providers.
+        self._register_configured_speech_factories()
+
+    def _register_configured_speech_factories(self) -> None:
+        """Explicit role entries cannot inherit another provider's factory."""
+        providers = getattr(self.config, "providers", {}) or {}
+        if not isinstance(providers, dict):
+            return
+        specs = {
+            "openai": (OpenAIProviderConfig, "OPENAI_API_KEY", {
+                "stt": self._make_openai_stt_factory, "tts": self._make_openai_tts_factory,
+            }),
+            "google": (GoogleProviderConfig, "GOOGLE_API_KEY", {
+                "stt": self._make_google_stt_factory, "tts": self._make_google_tts_factory,
+            }),
+            "deepgram": (DeepgramProviderConfig, "DEEPGRAM_API_KEY", {
+                "stt": self._make_deepgram_stt_factory, "tts": self._make_deepgram_tts_factory,
+            }),
+            "groq": (None, "GROQ_API_KEY", {
+                "stt": self._make_groq_stt_factory, "tts": self._make_groq_tts_factory,
+            }),
+            "azure": (None, "AZURE_SPEECH_KEY", {
+                "stt": self._make_azure_stt_realtime_factory, "tts": self._make_azure_tts_factory,
+            }),
+            "elevenlabs": (ElevenLabsProviderConfig, "ELEVENLABS_API_KEY", {
+                "tts": self._make_elevenlabs_tts_factory,
+            }),
+            "cambai": (CambAiProviderConfig, "CAMB_API_KEY", {
+                "tts": self._make_cambai_tts_factory,
+            }),
+        }
+        for name, raw in providers.items():
+            try:
+                role = _extract_role(str(name))
+            except PipelineOrchestratorError:
+                continue
+            if role not in {"stt", "tts"}:
+                continue
+            # An explicit entry owns this role even when its shape, kind or
+            # capability is invalid. Never retain a shared legacy factory.
+            self.register_factory(str(name), _make_placeholder_factory(role))
+            # Fish performs its own per-instance hydration (including legacy
+            # aliases and managed secrets). Restore only this entry's result.
+            fish_config = self._fishaudio_component_configs.get(str(name))
+            if isinstance(raw, (LocalProviderConfig, OpenAIProviderConfig)):
+                typed_kind = "local" if isinstance(raw, LocalProviderConfig) else "openai"
+                raw = {**raw.model_dump(exclude_unset=typed_kind == "openai"), "type": typed_kind}
+            prefix = _extract_provider(str(name)) or ""
+            kind = (
+                str(raw.get("type") or prefix).strip().lower()
+                if isinstance(raw, dict) else "fishaudio" if isinstance(raw, FishAudioProviderConfig) else None
+            )
+            if kind in {"full", "modular", "stt", "llm", "tts"}:
+                kind = prefix
+            if kind == "deepgram_flux":
+                kind = "deepgram"
+            def retain_extension():
+                injected = self._injected_registry.get(str(name))
+                if injected is not None:
+                    self.register_factory(str(name), injected)
+            if isinstance(raw, dict) and raw.get("enabled") is False:
+                continue
+            if role == "tts" and kind == "fishaudio" and fish_config is not None:
+                self.register_factory(str(name), self._make_fishaudio_tts_factory(fish_config))
+                continue
+            if not isinstance(raw, dict):
+                continue
+            if kind == "local":
+                local_config = self._hydrate_local_config(raw, component_key=str(name))
+                if local_config is not None:
+                    builder = self._make_local_stt_factory if role == "stt" else self._make_local_tts_factory
+                    self.register_factory(str(name), builder(local_config))
+                continue
+            spec = specs.get(kind)
+            if spec is None or role not in spec[2]:
+                if kind not in {*specs, "local", "fishaudio"}:
+                    retain_extension()
+                continue
+            if raw.get("enabled") is False:
+                continue
+            cls, legacy_env, builders = spec
+            payload = dict(raw)
+            if kind == "groq":
+                cls = GroqSTTProviderConfig if role == "stt" else GroqTTSProviderConfig
+            elif kind == "azure":
+                cls = AzureSTTProviderConfig if role == "stt" else AzureTTSProviderConfig
+            try:
+                if kind == "openai" and str(name) in {"openai_stt", "openai_llm", "openai_tts"}:
+                    base = providers.get("openai")
+                    if isinstance(base, OpenAIProviderConfig):
+                        base = base.model_dump(exclude_unset=True)
+                    if isinstance(base, dict) and base.get("enabled") is not False:
+                        payload = {**base, **payload}
+                # Distinguish valid-but-unavailable built-ins from invalid
+                # known settings before considering an injected extension.
+                cls(**provider_settings_payload(cls, payload))
+                # Preserve canonical OpenAI roles' historical shared-key fallback.
+                if kind == "openai" and str(name) in self._openai_component_configs:
+                    config = self._openai_component_configs[str(name)]
+                else:
+                    payload["api_key"] = resolve_secret_value(
+                        payload,
+                        file_field="api_key_file", env_field="api_key_env", inline_field="api_key",
+                        legacy_env_names=() if kind == "google" and payload.get("credentials_path") else (legacy_env,),
+                    )
+                    has_google_credentials = kind == "google" and (
+                        payload.get("credentials_path") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+                    )
+                    if not payload["api_key"] and not has_google_credentials:
+                        if not any(payload.get(key) for key in ("api_key", "api_key_file", "api_key_env")):
+                            retain_extension()
+                        continue
+                    if kind == "deepgram" and prefix == "deepgram_flux" and not payload.get("model"):
+                        payload["model"] = "flux-general-en"
+                    config = cls(**provider_settings_payload(cls, payload))
+                builder = builders[role]
+                if kind == "deepgram" and role == "stt" and config.model.startswith("flux-"):
+                    builder = self._make_deepgram_flux_stt_factory
+                elif kind == "azure" and role == "stt" and config.variant == "fast":
+                    builder = self._make_azure_stt_fast_factory
+                self.register_factory(str(name), builder(config))
+            except Exception:
+                logger.warning("Modular speech provider is unavailable: invalid configuration", component=str(name), provider_type=kind)
+
     def _register_configured_llm_factories(self) -> None:
         """Register every supported modular ``*_llm`` provider by its YAML key."""
         providers = getattr(self.config, "providers", {}) or {}
@@ -1089,13 +1384,11 @@ class PipelineOrchestrator:
         self,
         provider_config: OpenAIProviderConfig,
     ) -> ComponentFactory:
-        config_payload = provider_config.model_dump()
-
         def factory(component_key: str, options: Dict[str, Any]) -> Component:
             return OpenAISTTAdapter(
                 component_key,
                 self.config,
-                OpenAIProviderConfig(**config_payload),
+                provider_config.model_copy(deep=True),
                 options,
             )
 
@@ -1105,13 +1398,11 @@ class PipelineOrchestrator:
         self,
         provider_config: OpenAIProviderConfig,
     ) -> ComponentFactory:
-        config_payload = provider_config.model_dump()
-
         def factory(component_key: str, options: Dict[str, Any]) -> Component:
             return OpenAILLMAdapter(
                 component_key,
                 self.config,
-                OpenAIProviderConfig(**config_payload),
+                provider_config.model_copy(deep=True),
                 options,
             )
 
@@ -1153,13 +1444,11 @@ class PipelineOrchestrator:
         self,
         provider_config: OpenAIProviderConfig,
     ) -> ComponentFactory:
-        config_payload = provider_config.model_dump()
-
         def factory(component_key: str, options: Dict[str, Any]) -> Component:
             return OpenAITTSAdapter(
                 component_key,
                 self.config,
-                OpenAIProviderConfig(**config_payload),
+                provider_config.model_copy(deep=True),
                 options,
             )
 
@@ -1302,7 +1591,7 @@ class PipelineOrchestrator:
                     file_field="api_key_file",
                     env_field="api_key_env",
                     inline_field="api_key",
-                    legacy_env_names=("GOOGLE_API_KEY",),
+                    legacy_env_names=() if payload.get("credentials_path") else ("GOOGLE_API_KEY",),
                 )
                 config = GoogleProviderConfig(**payload)
             except Exception as exc:
@@ -1320,6 +1609,7 @@ class PipelineOrchestrator:
 
         if not (
             config.api_key
+            or config.credentials_path
             or os.getenv("GOOGLE_API_KEY")
             or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
         ):
@@ -1411,6 +1701,8 @@ class PipelineOrchestrator:
         candidates: Dict[str, Any] = {}
         if isinstance(providers, dict):
             for name, provider in providers.items():
+                if str(name) == "fishaudio" and "fishaudio_tts" in providers:
+                    continue  # Explicit role always owns the canonical alias.
                 if not isinstance(provider, (dict, FishAudioProviderConfig)):
                     continue
                 provider_type = (
@@ -1557,7 +1849,7 @@ class PipelineOrchestrator:
         if isinstance(raw_config, dict):
             merged.update(raw_config)
         elif isinstance(raw_config, OpenAIProviderConfig):
-            merged.update(raw_config.model_dump())
+            merged.update(raw_config.model_dump(exclude_unset=True))
         elif raw_config is not None:
             logger.warning(
                 "Unsupported OpenAI provider config type for pipelines",
@@ -1566,7 +1858,7 @@ class PipelineOrchestrator:
             )
             return None
 
-        if not merged:
+        if not merged and not isinstance(raw_config, OpenAIProviderConfig):
             return None
 
         provider_prefix = _extract_provider(component_key) or "openai"
@@ -1605,7 +1897,7 @@ class PipelineOrchestrator:
             if raw_base.get("enabled", True):
                 base.update(raw_base)
         elif isinstance(raw_base, OpenAIProviderConfig):
-            base.update(raw_base.model_dump())
+            base.update(raw_base.model_dump(exclude_unset=True))
 
         configs: Dict[str, OpenAIProviderConfig] = {}
         for role in ("stt", "llm", "tts"):

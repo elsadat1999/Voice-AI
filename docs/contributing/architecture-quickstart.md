@@ -13,6 +13,26 @@ and the [architecture deep dive](architecture-deep-dive.md).
 
 ## Services and ownership
 
+Admin's optional [transcription facade](../OpenAI-Compatible-Transcription.md)
+authenticates uploads before parsing, bounds FFmpeg decoding, and bridges to one
+killable Local AI batch worker. Live-call setup preempts batch work. This is not
+a replacement for the engine's live STT stream or a new transcription UI.
+Updater pending-action journals preserve same-version recovery; see
+[upgrade recovery](../CLI_TOOLS_GUIDE.md#interrupted-docker-builds-and-same-version-recovery).
+
+### v7.7 integration state
+
+Calendly's dedicated journal owns durable booking admission/reconciliation;
+uncertain writes do not replay. Its private credentials and journal are not
+automatically restored with application rollback. Pushover instead uses named
+phase tools and best-effort per-call duplicate control, not a durable outbox.
+Summary generation is invocation-local, selected-provider only. Runtime routing
+ignores the SQLite avatar columns. Legacy YAML avatar keys can still be retained
+in `extra_json` and re-emitted by the recovery exporter; that is not a backup of
+the current SQLite appearance columns.
+See [integration backups](../INTEGRATION_BACKUPS.md), [Calendly](../Calendly-calendar-tool.md),
+[Pushover](../Pushover.md), and [summaries](../In-Call-Summaries.md).
+
 | Component | Responsibility |
 | --- | --- |
 | `ai_engine` | ARI events, call routing, media, provider/pipeline sessions, tools and Call History |

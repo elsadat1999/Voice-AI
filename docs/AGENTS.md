@@ -17,12 +17,117 @@ Agents are managed in the Admin UI **Agents** tab and stored in `agents.db`. v7.
 
 ## Source of truth: agents.db
 
+### Inbound inactivity fallback
+
+Under **Agents → Advanced → Caller Inactivity Overrides**, choose an **Inbound
+timeout action**. **Hang up** retains the existing default. **Transfer to
+destination** requires a configured extension, queue, or ring group within this
+Agent's transfer destination scope. Configure inventory in Tools first; the
+transfer service must be enabled. This engine-owned action does not enable an
+AI-invoked transfer tool or widen the Agent's resource permissions.
+
+The fallback runs after the initial silence period, configured check-ins and
+reply grace. Caller activity during the final announcement cancels that timeout.
+Transfer mode has a separate **Transfer message**; blank uses its default and
+does not replace the Agent's saved hangup message. Save takes effect on new calls.
+Existing calls retain their captured policy and tool generation.
+
+Settings persist in `extra_json.no_input` as `timeout_action` (`hangup` or
+`transfer`), `fallback_destination` (an exact destination key), and optional
+`transfer_message` (1–500 characters). This is a per-Agent, inbound-only action;
+outbound watchdog opt-in remains supported but still ends inactive calls.
+Missing action fields and older engines retain hangup behavior. A rollback to
+an older engine does not implement the fallback, so restore the intended
+operator behavior before downgrading.
+
+Invalid settings are rejected by the UI and API. An unavailable destination or
+explicitly rejected handoff ends the call through normal cleanup. A missing key
+is never fuzzy-matched to another route. An uncertain response retains ownership
+protection: AVA does not repeat the transfer or automatically delete the caller.
+Bounded current-channel checks can confirm the target or observe channel removal;
+otherwise the engine logs that manual PBX inspection is required. A handoff that
+was still unconfirmed when cleanup froze the record reports an error, not a
+successful transfer. Call diagnostics retain the timeout action and result.
+
+Fax detection and repeated-tone watchdog hardening are separate. A fallback
+cannot run while activity keeps the watchdog from reaching its deadline.
+
+### Caller inactivity and acoustic bursts
+
+For inbound calls, raw audio VAD and Asterisk TalkDetect pause inactivity timing
+while input is active. A detector active-input interval shorter than one second resumes the
+remaining idle or reply-grace budget instead of buying an entirely new timeout.
+That budget also survives overlapping output, processing, or suspension pauses.
+TalkDetect barge-in during a watchdog prompt uses the same acoustic policy.
+There is at least a one-second recognition opportunity after a short burst
+(capped by the configured timeout/grace). Repeated fax-sized bursts therefore
+do not continually renew the full inactivity window or reset check-in attempts.
+
+Sustained acoustic input of at least one second and authoritative provider or
+pipeline activity still reset the policy. Sustained input is recognized even if
+it ends during a pause. Transcripts are not the sole way to protect callers:
+the watchdog never counts idle time during active input.
+Brief input during the final warning gets another reply grace; unconfirmed
+bursts do not cause that warning to repeat indefinitely. A recognized response
+starts a fresh policy cycle. This is not fax detection and does not identify a
+sender or provision a receiver. Outbound watchdog opt-in retains its previous
+reset behavior.
+
+`Caller inactivity state changed` INFO events report pause/resume/reset reason,
+activity source, phase, check-in count, remaining time and processing/output
+state. They contain no audio or transcript and are emitted on state transitions,
+not individual media frames. Use these events to distinguish acoustic resets
+from processing, output or lifecycle pauses before changing detector thresholds.
+
+### v7.7 workspace and integration access
+
+Searchable cards/list views lead to a routed General, Conversation, Tools and
+Advanced editor. Appearance presets/images never choose a voice. Nullable SQLite
+columns preserve images; YAML export is not an appearance backup. See [rollout](AGENTS_EXPERIENCE_ROLLOUT.md).
+
+Calendly requires explicit tool assignment before per-Agent appointment access
+(inherit, selected keys, or none). Empty/stale selections fail closed. Named
+Pushover tools use normal phase selectors/global opt-outs. Configure credentials
+in Tools; Agent policies narrow rather than expand authority.
+See [Calendly](Calendly-calendar-tool.md) and [Pushover](Pushover.md).
+
 | Path | Location |
 |------|----------|
 | Inside container | `/app/data/operator/agents.db` |
 | Host (relative to repo root) | `./data/operator/agents.db` |
 
 `agents.db` is a WAL-mode SQLite database. The Admin UI owns normal CRUD and optional legacy reconcile actions. The AI Engine owns the one-time startup import safety gate and reads the selected Agent per call — no restart is needed after editing an Agent.
+
+Each time the Admin UI opens the store, it sets `agents.db` to mode `0600` (owner-only) and does the same for `agents.db-wal` and `agents.db-shm` when they exist, where chmod is permitted. On a brand-new store the sidecars are created with SQLite's default `0644` with the umask applied (`0644` under umask `022`) while the schema is created, and they are set to `0600` before the Admin UI returns the open store. If chmod is refused, they keep that mode.
+
+Symlinked database paths are resolved once for each open. SQLite and permission updates use that resolved target, even if the configured link is retargeted during the open; a later open resolves the link again.
+
+Permission updates open files without following symlinks, verify the regular-file type, and change the mode through that same descriptor. Replacing a sidecar path with a symlink after verification cannot redirect the mode change to its target. File descriptors close even when a mode change is refused.
+
+### Host backup access policy
+
+Keep the live `agents.db`, `agents.db-wal` and `agents.db-shm` owner-only (`0600`).
+There is no supported group-read mode setting; an operator's manual `chmod 0640`
+is reset on the next Admin UI store open. Admin UI and the engine use the same
+service UID in the shipped images. Verify the actual numeric UID and bind-mount
+ownership on your host instead of assuming the host account name matches.
+
+Run host snapshots as that owning UID, or root, with read access to the resolved
+database and its existing WAL/SHM files and traversal access to their directories.
+Use SQLite's online backup API: independent copies of live DB/WAL/SHM files are
+not a coherent snapshot. Keep the snapshot file `0600` in a trusted `0700`
+directory. A different backup account may receive a separate completed snapshot;
+grant it access to that artifact rather than widening the live files' permissions.
+Snapshots contain Agent prompts and tool configuration and need private storage.
+
+Follow the tested [host backup and restore procedure](PRODUCTION_DEPLOYMENT.md#backup-and-disaster-recovery),
+including explicit mapping for `AGENTS_DB_PATH` overrides and a restore drill.
+The creation-window and refused-chmod limitations above still apply; this policy
+does not change startup permissions or guarantee private-from-creation behavior.
+Configuration export requires a verified snapshot of an existing Agents database;
+a failed snapshot returns an error without a ZIP. A genuinely absent database is
+reported explicitly in the export manifest, README and Admin UI warning. See
+[configuration export status](ADMIN_UI_GUIDE.md#configuration-backup-exports).
 
 On v7.4 startup, a headless-safe compatibility bridge atomically imports legacy YAML Contexts into `agents.db` when the store is empty. A populated Agent store is never overwritten. After startup, runtime routing reads Agents only and fails closed if the database is absent or unreadable.
 
@@ -39,6 +144,11 @@ exten => s,1,NoOp(AI Agent - Sales)
  same => n,Stasis(asterisk-ai-voice-agent)
  same => n,Hangup()
 ```
+
+The wizard creates `receptionist`, `sales` and `support` on fresh installs.
+`default` is not a special slug; omit `AI_AGENT` to use the active database default.
+Generated snippets use the effective Stasis application from base + local YAML.
+See [First successful call](FIRST_CALL.md) for PBX routing and verification.
 
 Set `AI_AGENT` to the agent's **slug** (the identifier shown on each agent card in the Admin UI). The engine resolves the full configuration from `agents.db` and uses it for the call.
 
@@ -157,3 +267,8 @@ Both figures come from `call_records.context_name` in `call_history.db` joined o
 - [OPERATOR_MIGRATION.md](OPERATOR_MIGRATION.md) — one-time YAML→agents.db migration, recovery, and rollback boundaries.
 - [Configuration-Reference.md](Configuration-Reference.md) — legacy YAML schema and current global configuration.
 - [FreePBX-Integration-Guide.md](FreePBX-Integration-Guide.md) — dialplan setup and channel variable reference.
+
+
+## After conversation
+
+Under Agent Tools, **After conversation** inherits or narrows the global completion destinations and default. The shared transfer resource policy still applies. Optional surveys require caller acceptance and an explicit `hangup_call.next_step`; explicit `hangup` disconnects after the farewell. Agent changes apply to new conversations. See [Conversation completion](Conversation-Completion.md).

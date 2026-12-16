@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from constants import kokoro_voice_language
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -83,6 +84,9 @@ class LocalAIConfig:
     sherpa_vad_min_silence_ms: int = 700
     sherpa_vad_min_speech_ms: int = 200
     sherpa_offline_preroll_ms: int = 350
+    # SenseVoice models (auto-detected in Sherpa offline mode)
+    sherpa_sense_voice_language: str = "auto"
+    sherpa_sense_voice_use_itn: bool = True
     tone_model_path: str = "/app/models/stt/t-one"
     tone_decoder_type: str = "beam_search"
     tone_kenlm_path: str = ""
@@ -273,6 +277,8 @@ class LocalAIConfig:
             sherpa_vad_min_silence_ms=_parse_int(os.getenv("SHERPA_VAD_MIN_SILENCE_MS"), 700),
             sherpa_vad_min_speech_ms=_parse_int(os.getenv("SHERPA_VAD_MIN_SPEECH_MS"), 200),
             sherpa_offline_preroll_ms=_parse_int(os.getenv("SHERPA_OFFLINE_PREROLL_MS"), 350),
+            sherpa_sense_voice_language=(os.getenv("SHERPA_SENSE_VOICE_LANGUAGE", "auto") or "auto").strip().lower(),
+            sherpa_sense_voice_use_itn=_parse_bool(os.getenv("SHERPA_SENSE_VOICE_USE_ITN"), default=True),
             tone_model_path=os.getenv("TONE_MODEL_PATH", "/app/models/stt/t-one"),
             tone_decoder_type=(os.getenv("TONE_DECODER_TYPE", "beam_search") or "beam_search").strip().lower(),
             tone_kenlm_path=os.getenv("TONE_KENLM_PATH", ""),
@@ -332,7 +338,7 @@ class LocalAIConfig:
             melotts_speed=float(os.getenv("MELOTTS_SPEED", "1.0")),
             kokoro_voice=os.getenv("KOKORO_VOICE") or os.getenv("LOCAL_TTS_VOICE", "af_heart"),
             kokoro_mode=(os.getenv("KOKORO_MODE", "local") or "local").strip().lower(),
-            kokoro_lang=os.getenv("KOKORO_LANG", "a"),
+            kokoro_lang=os.getenv("KOKORO_LANG") or kokoro_voice_language(os.getenv("KOKORO_VOICE") or os.getenv("LOCAL_TTS_VOICE", "af_heart")) or "a",
             kokoro_model_path=os.getenv("KOKORO_MODEL_PATH", "/app/models/tts/kokoro"),
             kokoro_api_base_url=(os.getenv("KOKORO_API_BASE_URL", "") or "").strip(),
             kokoro_api_key=(os.getenv("KOKORO_API_KEY", "") or "").strip(),

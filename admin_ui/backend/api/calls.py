@@ -4,6 +4,7 @@ Call History API endpoints (Milestone 21).
 Provides REST API for viewing, searching, and managing call history records.
 """
 
+import asyncio
 import csv
 import io
 import json
@@ -13,6 +14,9 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import stat
+import tempfile
+from contextlib import contextmanager
 import sys
 import wave
 from datetime import datetime, timedelta, timezone
@@ -22,6 +26,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 from zoneinfo import ZoneInfo
 
@@ -342,9 +347,32 @@ def _resolve_agent(record, agent_names: Optional[Dict[str, str]]):
     return context_name, agent_name
 
 
+from src.core.credential_fields import mask_business_data
+
+
 def _record_to_response(record, agent_names: Optional[Dict[str, str]] = None) -> CallRecordResponse:
     """Convert a CallRecord to a response model."""
     agent_slug, agent_name = _resolve_agent(record, agent_names)
+    diagnostics = dict(getattr(record, "diagnostics_snapshot", {}) or {})
+    completion = diagnostics.get("conversation_completion") or {}
+    if isinstance(completion, dict) and completion.get("id"):
+        try:
+            from src.core.handoff_journal import HandoffJournal
+            current = HandoffJournal().get(completion["id"])
+            if current and current.get("conversation_id") == diagnostics.get("conversation_id"):
+                diagnostics["conversation_completion"] = current
+        except Exception:
+            pass  # Historical evidence remains available if the journal was archived.
+    completion = diagnostics.get("conversation_completion")
+    if isinstance(completion, dict):
+        completion = dict(completion)
+        from src.tools.telephony.completion import executable_route, valid_key
+        eligible_request = (completion.get("result") == "ineligible"
+                            and valid_key(completion.get("requested_next_step"))
+                            and executable_route(completion.get("route")))
+        if not eligible_request and (completion.get("requested_next_step") not in ("hangup", completion.get("next_step")) or completion.get("result") == "unavailable"):
+            completion["requested_next_step"] = "<invalid>"
+        diagnostics["conversation_completion"] = completion
     return CallRecordResponse(
         id=record.id,
         call_id=record.call_id,
@@ -371,9 +399,9 @@ def _record_to_response(record, agent_names: Optional[Dict[str, str]] = None) ->
         external_call_id=getattr(record, "external_call_id", None),
         external_direction=getattr(record, "external_direction", None),
         external_disposition=getattr(record, "external_disposition", None),
-        external_metadata=getattr(record, "external_metadata", {}) or {},
-        call_metadata=getattr(record, "call_metadata", {}) or {},
-        call_metadata_updates=getattr(record, "call_metadata_updates", []) or [],
+        external_metadata=mask_business_data(getattr(record, "external_metadata", {}) or {}),
+        call_metadata=mask_business_data(getattr(record, "call_metadata", {}) or {}),
+        call_metadata_updates=mask_business_data(getattr(record, "call_metadata_updates", []) or []),
         tool_calls=_normalize_tool_calls(record.tool_calls or []),
         pre_call_tool_calls=_normalize_phase_tool_calls(
             getattr(record, "pre_call_tool_calls", None) or [], "pre_call"
@@ -387,7 +415,7 @@ def _record_to_response(record, agent_names: Optional[Dict[str, str]] = None) ->
         caller_audio_format=record.caller_audio_format,
         codec_alignment_ok=record.codec_alignment_ok,
         barge_in_count=record.barge_in_count,
-        diagnostics_snapshot=getattr(record, "diagnostics_snapshot", {}) or {},
+        diagnostics_snapshot=diagnostics,
         created_at=record.created_at.isoformat() if record.created_at else None,
     )
 
@@ -431,7 +459,7 @@ async def get_providers_health():
     Returns a map of provider name -> health status.
     Status values: healthy, degraded, error, no_data.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
 
     provider_stats: dict[str, dict] = {}
@@ -546,7 +574,7 @@ async def list_calls(
     """
     List call history records with pagination and filtering.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
 
     # Get total count (with all filters for accurate pagination)
     total = await store.count(**filters)
@@ -584,7 +612,7 @@ async def get_call_stats(
     Accepts the same filters as the call list so the summary cards describe
     exactly the calls the operator is looking at.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
 
     stats = await store.get_stats(**filters)
 
@@ -623,7 +651,7 @@ async def get_filter_options():
     """
     Get distinct values for filter dropdowns.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     
     providers = await store.get_distinct_values("provider_name")
     pipelines = await store.get_distinct_values("pipeline_name")
@@ -671,13 +699,13 @@ async def get_call(record_id: str):
     """
     Get a single call record by ID.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     
     record = await store.get(record_id)
     if not record:
         raise HTTPException(status_code=404, detail="Call record not found")
     
-    return _record_to_response(record, _agent_name_map())
+    return await asyncio.to_thread(_record_to_response, record, _agent_name_map())
 
 
 @router.get("/calls/{record_id}/transcript")
@@ -685,7 +713,7 @@ async def get_call_transcript(record_id: str):
     """
     Get just the conversation history for a call.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     
     record = await store.get(record_id)
     if not record:
@@ -707,60 +735,76 @@ _RECORDING_EXTENSIONS = {".wav", ".ulaw", ".gsm"}
 
 
 def _has_exact_call_id(filename: str, call_id: str) -> bool:
-    """Verify the filename contains the exact call_id as a delimited token.
+    """Match a whole identifier token, never a prefix or dotted suffix."""
+    return bool(re.search(rf"(?<![A-Za-z0-9.]){re.escape(call_id)}(?![A-Za-z0-9.])", Path(filename).stem))
 
-    Asterisk recording filenames use the pattern ``...-{epoch}.{seq}.wav``
-    where ``{epoch}.{seq}`` is the channel unique ID (our ``call_id``).
-    A naive ``*call_id*`` glob can false-match when one ID is a prefix of
-    another (e.g. ``.26`` vs ``.265``).  We check that the call_id appears
-    bounded by non-alphanumeric characters (typically ``-`` and ``.wav``).
+
+@contextmanager
+def _open_recording(recording: Path):
+    """Open beneath the trusted mount, refusing links in every component.
+
+    Directory descriptors pin ancestors against rename/replacement races. The
+    caller reads/stats this descriptor, never reopens the verified pathname.
     """
-    import re
-    return bool(re.search(rf"(?<![0-9]){re.escape(call_id)}(?![0-9])", filename))
-
-
-def _is_supported_recording(match: Path) -> bool:
-    return match.suffix.lower() in _RECORDING_EXTENSIONS
+    fds = []
+    try:
+        parts = recording.relative_to(_RECORDING_BASE).parts
+        if not parts or any(p in (".", "..") for p in parts):
+            raise ValueError("Invalid recording path")
+        fd = os.open(_RECORDING_BASE, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        fds.append(fd)
+        for part in parts[:-1]:
+            fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            fds.append(fd)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        fds.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("Not a regular recording")
+        with os.fdopen(os.dup(fd), "rb") as source:
+            yield source
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Recording file not found") from None
+    except (OSError, ValueError):
+        raise HTTPException(status_code=409, detail="Recording path is unavailable or unsafe") from None
+    finally:
+        for fd in reversed(fds):
+            os.close(fd)
 
 
 def _find_recording(call_id: str, start_time=None) -> Optional[Path]:
-    """Find a recording file matching the given Asterisk call_id."""
+    """Search flat and YYYY/MM/DD layouts; never guess between recordings.
+
+    Identical stems in the same directory are format variants (WAV, then ULAW,
+    then GSM). Different stems/directories or duplicate case variants conflict.
+    Date is not an ownership signal, so all supported directories are checked.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_:-]+(?:\.[A-Za-z0-9_:-]+)*", call_id or ""):
+        raise HTTPException(status_code=409, detail="Call identifier cannot be matched safely")
     base = _RECORDING_BASE
-    if not base.is_dir():
+    if not base.exists():
         return None
+    candidates = []
+    try:
+        for pattern in (f"*{call_id}*.*", f"*/*/*/*{call_id}*.*"):
+            for match in base.glob(pattern):
+                if match.suffix.lower() not in _RECORDING_EXTENSIONS or not _has_exact_call_id(match.name, call_id):
+                    continue
+                with _open_recording(match):
+                    pass
+                candidates.append(match)
+    except OSError:
+        raise HTTPException(status_code=409, detail="Recording directory is unavailable") from None
+    if not candidates:
+        return None
+    groups = {(p.parent, p.stem) for p in candidates}
+    if len(groups) != 1 or len({p.suffix.lower() for p in candidates}) != len(candidates):
+        raise HTTPException(status_code=409, detail="Multiple recordings match this call; resolve the ambiguity before playback")
+    priority = {".wav": 0, ".ulaw": 1, ".gsm": 2}
+    return min(candidates, key=lambda p: priority[p.suffix.lower()])
 
-    import glob as _glob_mod
-    safe_id = _glob_mod.escape(call_id)
-    pattern = f"*{safe_id}*.*"
 
-    def _check(match: Path) -> bool:
-        return (
-            match.is_file()
-            and match.resolve().is_relative_to(base.resolve())
-            and _is_supported_recording(match)
-            and _has_exact_call_id(match.name, call_id)
-        )
-
-    # Fast path: date-scoped directory (YYYY/MM/DD)
-    if start_time:
-        dt = start_time if isinstance(start_time, datetime) else datetime.fromisoformat(str(start_time))
-        date_dir = base / dt.strftime("%Y") / dt.strftime("%m") / dt.strftime("%d")
-        if date_dir.is_dir():
-            for match in sorted(date_dir.glob(pattern)):
-                if _check(match):
-                    return match
-
-    # Fallback: root directory (legacy flat layout)
-    for match in sorted(base.glob(pattern)):
-        if _check(match):
-            return match
-
-    # Last resort: recursive search across all date folders
-    for match in sorted(base.glob(f"*/*/*/*{safe_id}*.*")):
-        if _check(match):
-            return match
-
-    return None
+def _recording_empty(recording: Path, size: int) -> bool:
+    return size == 0 or (recording.suffix.lower() == ".wav" and size <= _MIN_VALID_WAV_SIZE)
 
 
 def _ulaw_recording_to_wav_bytes(recording: Path) -> bytes:
@@ -821,22 +865,26 @@ def _transcode_recording_to_wav_bytes(recording: Path) -> bytes:
             raw_timeout,
         )
         timeout_sec = 120.0
-    try:
-        result = subprocess.run(
-            [sox, str(recording), "-t", "wav", "-"],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout_sec,
-        )
-    except subprocess.TimeoutExpired:
-        raise HTTPException(status_code=504, detail="Recording transcode timed out")
+    # SoX otherwise preserves GSM encoding inside the WAV container, which
+    # browsers cannot decode. A seekable output also gets accurate WAV lengths.
+    with tempfile.TemporaryDirectory(prefix="aava-recording-decode-") as directory:
+        output = Path(directory) / "decoded.wav"
+        try:
+            result = subprocess.run(
+                [sox, str(recording), "-e", "signed-integer", "-b", "16", str(output)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=timeout_sec,
+            )
+        except subprocess.TimeoutExpired:
+            raise HTTPException(status_code=504, detail="Recording transcode timed out")
 
-    if result.returncode != 0 or not result.stdout:
-        stderr = result.stderr.decode("utf-8", errors="replace").strip()
-        logger.warning("Failed to transcode recording for playback: %s", stderr)
-        raise HTTPException(status_code=422, detail="Recording file could not be decoded for playback")
-    return result.stdout
+        if result.returncode != 0 or not output.is_file() or output.stat().st_size <= _MIN_VALID_WAV_SIZE:
+            logger.warning("Failed to transcode recording for playback")
+            raise HTTPException(status_code=422, detail="Recording file could not be decoded for playback")
+        return output.read_bytes()
+
 
 
 def _recording_response(recording: Path):
@@ -874,55 +922,94 @@ def _recording_response(recording: Path):
 class RecordingInfoResponse(BaseModel):
     has_recording: bool = False
     filename: Optional[str] = None
+    # Kept null for clients that used the old field; never disclose host paths.
     file_path: Optional[str] = None
     file_size_bytes: int = 0
     duration_hint: Optional[str] = None
 
 
-@router.get("/calls/{record_id}/recording", response_model=RecordingInfoResponse)
-async def get_call_recording_info(record_id: str):
-    """Check if a recording exists for a call and return metadata."""
-    store = _get_call_history_store()
-    record = await store.get(record_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="Call record not found")
-
-    recording = _find_recording(record.call_id, record.start_time)
-    if not recording or not recording.is_file():
+def _recording_info(call_id, start_time):
+    recording = _find_recording(call_id, start_time)
+    if not recording:
         return RecordingInfoResponse()
-
-    size = recording.stat().st_size
+    with _open_recording(recording) as source:
+        size = os.fstat(source.fileno()).st_size
     return RecordingInfoResponse(
-        has_recording=True,
-        filename=recording.name,
-        file_path=str(recording),
-        file_size_bytes=size,
-        duration_hint="empty" if size <= _MIN_VALID_WAV_SIZE else None,
+        has_recording=True, filename=recording.name, file_size_bytes=size,
+        duration_hint="empty" if _recording_empty(recording, size) else None,
     )
 
 
-async def _stream_call_recording(record_id: str):
-    """Stream the call recording file for browser playback."""
-    store = _get_call_history_store()
+@router.get("/calls/{record_id}/recording", response_model=RecordingInfoResponse)
+async def get_call_recording_info(record_id: str):
+    store = await asyncio.to_thread(_get_call_history_store)
     record = await store.get(record_id)
     if not record:
         raise HTTPException(status_code=404, detail="Call record not found")
+    from api.logs import _call_log_channel_id
+    return await run_in_threadpool(_recording_info, _call_log_channel_id(record), record.start_time)
 
-    recording = _find_recording(record.call_id, record.start_time)
-    if not recording or not recording.is_file():
+
+class _RecordingFileResponse(FileResponse):
+    """Remove the private snapshot on success, disconnect, or response failure."""
+    def __init__(self, directory, path, filename, download):
+        self.directory = directory
+        super().__init__(
+            path, media_type="audio/wav", filename=filename,
+            content_disposition_type="attachment" if download else "inline",
+            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def __call__(self, scope, receive, send):
+        try:
+            # Do not hand a temporary path to a server's deferred pathsend.
+            scope = dict(scope, extensions={k: v for k, v in scope.get("extensions", {}).items() if k != "http.response.pathsend"})
+            await super().__call__(scope, receive, send)
+        finally:
+            self.directory.cleanup()
+
+
+def _prepare_recording(call_id, start_time, download):
+    recording = _find_recording(call_id, start_time)
+    if not recording:
         raise HTTPException(status_code=404, detail="Recording file not found")
+    directory = tempfile.TemporaryDirectory(prefix="aava-recording-")
+    try:
+        snapshot = Path(directory.name) / ("source" + recording.suffix.lower())
+        with _open_recording(recording) as source, snapshot.open("wb") as dest:
+            before = os.fstat(source.fileno())
+            if _recording_empty(recording, before.st_size):
+                raise HTTPException(status_code=404, detail="Recording is empty (no audio captured)")
+            # Bound per-request input and reject growing/actively written files.
+            if before.st_size > 256 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Recording is too large for browser access")
+            remaining = before.st_size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise HTTPException(status_code=409, detail="Recording changed; retry when recording is complete")
+                dest.write(chunk)
+                remaining -= len(chunk)
+            after = os.fstat(source.fileno())
+            if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise HTTPException(status_code=409, detail="Recording changed; retry when recording is complete")
+        response = _recording_response(snapshot)
+        if isinstance(response, Response) and not isinstance(response, FileResponse):
+            snapshot = Path(directory.name) / "playback.wav"
+            snapshot.write_bytes(response.body)
+        return _RecordingFileResponse(directory, snapshot, recording.with_suffix(".wav").name, download)
+    except BaseException:
+        directory.cleanup()
+        raise
 
-    # Codec-aware empty detection: the 44-byte threshold is WAV-header
-    # specific. A .ulaw / .gsm recording with 44 bytes of audio is short
-    # but valid; only reject when (a) size==0, or (b) it's a .wav and
-    # the file is at or below the bare WAV header size (CodeRabbit on
-    # PR #396).
-    size = recording.stat().st_size
-    is_wav = recording.suffix.lower() == ".wav"
-    if size == 0 or (is_wav and size <= _MIN_VALID_WAV_SIZE):
-        raise HTTPException(status_code=404, detail="Recording is empty (no audio captured)")
 
-    return _recording_response(recording)
+async def _stream_call_recording(record_id: str, download: bool = False):
+    store = await asyncio.to_thread(_get_call_history_store)
+    record = await store.get(record_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="Call record not found")
+    from api.logs import _call_log_channel_id
+    return await run_in_threadpool(_prepare_recording, _call_log_channel_id(record), record.start_time, download)
 
 
 @router.get("/calls/{record_id}/recording/audio")
@@ -935,12 +1022,18 @@ async def stream_call_recording(record_id: str):
     return await _stream_call_recording(record_id)
 
 
+@router.get("/calls/{record_id}/recording/download")
+async def download_call_recording(record_id: str):
+    """Download the same browser-playable WAV representation as playback."""
+    return await _stream_call_recording(record_id, download=True)
+
+
 @router.delete("/calls/{record_id}")
 async def delete_call(record_id: str):
     """
     Delete a single call record.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     
     success = await store.delete(record_id)
     if not success:
@@ -963,7 +1056,7 @@ async def bulk_delete_calls(
             detail="Must specify either before_date or older_than_days"
         )
     
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
     
     if older_than_days:
         cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
@@ -984,7 +1077,7 @@ async def export_calls_csv(
     """
     Export call records as CSV with all filters matching the UI.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
 
     # Get all matching records (limit to 10000 for safety)
     records = await store.list(
@@ -1019,7 +1112,7 @@ async def export_calls_csv(
             r.transfer_destination or "", r.error_message or "",
             len(r.tool_calls), round(r.avg_turn_latency_ms, 2), round(r.max_turn_latency_ms, 2),
             r.total_turns, r.barge_in_count,
-            json.dumps(getattr(r, "call_metadata", {}) or {}, ensure_ascii=False, sort_keys=True),
+            json.dumps(mask_business_data(getattr(r, "call_metadata", {}) or {}), ensure_ascii=False, sort_keys=True),
         ]
         writer.writerow([_csv_safe_cell(value) for value in row])
     
@@ -1041,7 +1134,7 @@ async def export_calls_json(
     """
     Export call records as JSON with all filters matching the UI.
     """
-    store = _get_call_history_store()
+    store = await asyncio.to_thread(_get_call_history_store)
 
     # Get all matching records (limit to 10000 for safety)
     records = await store.list(
@@ -1053,10 +1146,13 @@ async def export_calls_json(
     
     # Convert to JSON-serializable format
     agent_names = _agent_name_map()
+    converted = await asyncio.to_thread(
+        lambda: [_record_to_response(r, agent_names).model_dump() for r in records]
+    )
     data = {
         "exported_at": datetime.now().isoformat(),
         "total_records": len(records),
-        "records": [_record_to_response(r, agent_names).model_dump() for r in records]
+        "records": converted
     }
     
     json_content = json.dumps(data, indent=2)
