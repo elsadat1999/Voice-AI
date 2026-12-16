@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List, Callable, Dict, Any, Optional
+from typing import List, Callable, Dict, Any, Literal, Optional
 import time
 import asyncio
 
@@ -16,6 +16,10 @@ class AIProviderInterface(ABC):
 
     This class defines the contract that all AI provider implementations must follow.
     """
+    # What the live transcript can show for calls on this provider. Each adapter
+    # declares its own value; the engine copies it onto the session at start.
+    transcript_capability: Literal["finals", "finals_lagged", "finals_no_corrections", "none"] = "none"
+
     def __init__(self, on_event: Callable[[Dict[str, Any]], None]):
         self.on_event = on_event
         self.provider_key: str = self.__class__.__name__
@@ -35,6 +39,15 @@ class AIProviderInterface(ABC):
             self._handoff_callback = None
             return
         async def wrapped(event):
+            # A stopped provider may still dispatch a buffered chunk after the
+            # channel has re-entered Stasis. Never resolve it by channel ID alone.
+            owner = getattr(self, "_tool_owner_session", None)
+            if owner is not None and event.get("type") in (
+                "AgentAudio", "AgentAudioDone", "AgentAudioFailed", "GoogleAudioGenerationComplete",
+            ) and (
+                owner.resamplers is None or owner.call_id != event.get("call_id")
+            ):
+                return
             native = getattr(self, "_current_response_id", None)
             enriched = self._handoff_evidence.event(event, native)
             if any(key.startswith("_handoff_") for key in enriched):

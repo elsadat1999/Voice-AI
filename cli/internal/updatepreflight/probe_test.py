@@ -1,4 +1,6 @@
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 import pytest
 
@@ -12,11 +14,41 @@ G = 1024**3
 
 def test_selected_set_and_updater_budget():
     assert m.requirements([])["disk"] == 2 * G
-    assert m.requirements(["ai_engine"])["disk"] == 8 * G
-    assert m.requirements(["ai_engine", "admin_ui"])["disk"] == 12 * G
+    assert m.requirements(["ai_engine"])["disk"] == 5 * G
+    assert m.requirements(["ai_engine", "admin_ui"])["disk"] == 9 * G
     assert m.requirements(["local_ai_server"])["disk"] == 18 * G
+    assert m.requirements(["ava_agent"])["disk"] == 4 * G
+    assert m.requirements(["ava_bot", "ava_agent"])["disk"] == 6 * G
     with pytest.raises(ValueError):
         m.requirements(["supplied"])
+
+
+M = 1024**2
+
+
+def _optional(mem_available, services):
+    r = m.requirements(services)
+    m.assess(r, {"docker_free": r["disk"], "project_free": 2 * G, "mem_total": 2 * G,
+                 "mem_available": mem_available, "swap_free": 0})
+
+
+def test_optional_installs_keep_runtime_headroom_after_their_limits():
+    assert m.requirements(["ava_agent"])["runtime"] == 512 * M
+    assert m.requirements(["ava_bot", "ava_agent"])["runtime"] == 512 * M
+    _optional(512 * M + 768 * M, ["ava_agent"])
+    with pytest.raises(m.Refusal, match="768 MiB") as refusal:
+        _optional(512 * M + 768 * M - 1, ["ava_agent"])
+    assert "Local AI" not in str(refusal.value)
+    _optional(768 * M, ["ava_bot"])
+    with pytest.raises(m.Refusal, match="768 MiB"):
+        _optional(768 * M - 1, ["ava_bot"])
+
+
+def test_runtime_headroom_is_only_for_optional_installs():
+    # Engine and Admin updates keep their existing rules; Local AI keeps its own memory check.
+    assert m.requirements(["ai_engine", "admin_ui"])["runtime"] is None
+    _optional(M, ["ai_engine", "admin_ui"])
+    assert m.requirements(["local_ai_server"])["runtime"] is None
 
 
 def test_local_ai_measured_capacity_and_final_boundary():
@@ -83,7 +115,7 @@ def test_cold_spool_checks_existing_ancestor_without_persistent_state(tmp_path):
 def test_web_mounts_only_sentinel_and_meminfo_and_fixed_project(monkeypatch):
     calls = []
 
-    def fake(args, timeout=12):
+    def fake(args, timeout=12, **kwargs):
         calls.append(args)
         if args[:2] == ["docker", "inspect"]:
             return (
@@ -99,9 +131,17 @@ def test_web_mounts_only_sentinel_and_meminfo_and_fixed_project(monkeypatch):
     monkeypatch.setenv("PROJECT_ROOT", "/app/project")
     monkeypatch.setattr(m, "command", fake)
     monkeypatch.setattr(m.os, "getuid", lambda: 1000)
-    m.measure_web({"DockerRootDir": "/var/lib/docker", "ID": "daemon", "ServerVersion": "23.0.0"}, "/install")
+    result = m.measure_web({"DockerRootDir": "/var/lib/docker", "ID": "daemon", "ServerVersion": "23.0.0"}, "/install")
+    assert result["mem_total"] == 99999999999
     runs = [a for a in calls if a[:2] == ["docker", "run"]]
     assert len(runs) == 3
+    for args in runs:
+        if "measure" in args:
+            assert not any(arg.startswith("--memory") for arg in args)
+            assert args[args.index("-c") + 1] == m.MEASURE_BOOTSTRAP
+            assert "type=bind,src=/proc/meminfo,dst=/meminfo,readonly" in args
+        else:
+            assert "--memory=64m" in args
     assert all(
         "--network=none" in a and "--cap-drop=ALL" in a and "--read-only" in a
         for a in runs
@@ -109,6 +149,19 @@ def test_web_mounts_only_sentinel_and_meminfo_and_fixed_project(monkeypatch):
     mounts = [a[i + 1] for a in runs for i, x in enumerate(a) if x == "--mount"]
     assert "type=bind,src=/var/lib/docker/engine-id,dst=/sentinel,readonly" in mounts
     assert not any("src=/var/lib/docker," in x for x in mounts)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Docker helper runs on Linux")
+@pytest.mark.parametrize("inherited", [48, 128])
+def test_measure_limits_address_space_before_loading_probe(inherited):
+    prefix = ("import resource; n = %d * 1024**2; "
+              "resource.setrlimit(resource.RLIMIT_AS, (n, n)); ") % inherited
+    script = Path(m.__file__).read_text().split('if __name__ == "__main__":')[0]
+    output = subprocess.check_output(
+        [sys.executable, "-I", "-S", "-c", prefix + m.MEASURE_BOOTSTRAP],
+        input=(script + "\nprint(*resource.getrlimit(resource.RLIMIT_AS))").encode(),
+    )
+    assert list(map(int, output.split())) == [min(64, inherited) * 1024**2] * 2
 
 
 def test_spool_denied_to_normal_writer(monkeypatch, tmp_path):
@@ -164,7 +217,7 @@ def test_legacy_rootful_local_daemon_needs_no_helper_image(monkeypatch, tmp_path
     def opened(path, *args, **kwargs):
         if path == "/proc/1234/comm":
             return io.StringIO("dockerd\n")
-        if path == "/proc/1234/mountinfo":
+        if path in ("/proc/1234/mountinfo", "/proc/self/mountinfo"):
             return io.StringIO(
                 f"1 0 {m.os.major(device)}:{m.os.minor(device)} / / rw - ext4 /dev/synthetic rw\n"
             )
@@ -278,3 +331,22 @@ def test_builder_inspection_accepts_only_one_native_driver_header(monkeypatch, r
     else:
         with pytest.raises(m.Refusal):
             m.check_builder()
+
+
+@pytest.mark.parametrize("total_mib,available_mib,allowed", [
+    (49152, 32768, True), (64, 48, False), (49152, 2048, False),
+])
+def test_lxcfs_guest_memory_still_enforces_capacity(tmp_path, total_mib, available_mib, allowed):
+    # Model the values visible to a reader inside a guest, including a real
+    # 64 MiB limit. Never substitute the outer node's RAM for guest capacity.
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {total_mib * 1024} kB\nMemAvailable: {available_mib * 1024} kB\nSwapFree: 0 kB\n")
+    values = m.memory(meminfo)
+    req = m.requirements(["local_ai_server"])
+    measured = dict(docker_free=req["disk"], project_free=2 * G, mem_total=values["MemTotal"],
+                    mem_available=values["MemAvailable"], swap_free=values["SwapFree"])
+    if allowed:
+        m.assess(req, measured)
+    else:
+        with pytest.raises(m.Refusal, match="memory"):
+            m.assess(req, measured)

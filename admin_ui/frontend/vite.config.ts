@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
@@ -6,7 +7,33 @@ import autoprefixer from 'autoprefixer'
 
 // https://vitejs.dev/config/
 export default defineConfig({
-    plugins: [react()],
+    plugins: [
+        react(),
+        {
+            name: 'verify-monaco-sanitizer',
+            apply: 'build',
+            generateBundle(_, bundle) {
+                const modules = Object.values(bundle).flatMap(chunk =>
+                    chunk.type === 'chunk' ? chunk.moduleIds : []);
+                if (modules.some(id => id.includes('/monaco-editor/') && id.includes('/dompurify/'))
+                    || !modules.some(id => id.includes('/node_modules/dompurify/dist/'))) {
+                    this.error('Expected Monaco to use the installed DOMPurify package. Check the sanitizer alias.');
+                }
+            },
+        },
+        {
+            name: 'ava-bot-operator-guide',
+            resolveId(id) {
+                if (id === 'virtual:ava-bot-guide') return '\0' + id;
+            },
+            load(id) {
+                if (id !== '\0virtual:ava-bot-guide') return;
+                const manual = path.resolve(__dirname, '../../docs/ava-bot.md');
+                this.addWatchFile(manual);
+                return 'export default ' + JSON.stringify(readFileSync(manual, 'utf8'));
+            },
+        },
+    ],
     // Vitest: globals enables @testing-library/react's automatic afterEach
     // cleanup (so portal-rendered dialogs don't leak across component tests).
     test: {
@@ -25,8 +52,12 @@ export default defineConfig({
             ],
         },
     },
+    // Keep Monaco's relative sanitizer import visible to the alias during development.
+    optimizeDeps: { exclude: ['monaco-editor'] },
     resolve: {
         alias: {
+            // Monaco 0.55.0 embeds DOMPurify 3.2.7 even with an npm override.
+            './dompurify/dompurify.js': 'dompurify',
             "@": path.resolve(__dirname, "./src"),
         },
     },
@@ -45,6 +76,11 @@ export default defineConfig({
     },
     server: {
         proxy: {
+            '^/api/agents/(?:[^/]+/)?test/audio$': {
+                target: 'http://localhost:8000',
+                ws: true,
+                changeOrigin: false,
+            },
             '/api': {
                 target: 'http://localhost:8000',
                 changeOrigin: true,

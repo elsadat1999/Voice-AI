@@ -113,7 +113,10 @@ class _BlockingLLM(LLMComponent):
 
 
 class _ToolOnlyThenTextLLM(LLMComponent):
-    def __init__(self):
+    def __init__(self, name="transcript_tool", parameters=None, answer="Done"):
+        self.answer = answer
+        self.name = name
+        self.parameters = parameters or {}
         self.calls = 0
         self.completed = asyncio.Event()
 
@@ -125,13 +128,13 @@ class _ToolOnlyThenTextLLM(LLMComponent):
                 tool_calls=[
                     {
                         "id": "pipeline-tool-1",
-                        "name": "transcript_tool",
-                        "parameters": {},
+                        "name": self.name,
+                        "parameters": self.parameters,
                     }
                 ],
             )
         self.completed.set()
-        return LLMResponse(text="Done", tool_calls=[])
+        return LLMResponse(text=self.answer, tool_calls=[])
 
 
 class _AllowedThenDisallowedToolLLM(LLMComponent):
@@ -630,10 +633,165 @@ async def test_pipeline_tool_continuation_uses_negotiated_stream_and_drains():
             "playback_type": "pipeline-tts",
             "source_encoding": "linear16",
             "source_sample_rate": 16000,
+            "reuse_existing": False,
+            "source_owner_check": None,
         },
     )
     assert manager.drained == [b"pcm16-a", b"pcm16-b"]
     assert engine._pipeline_tts_uses_streaming(pipeline) is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chunk", [b"stale-audio", None])
+async def test_pipeline_stream_put_rechecks_turn_before_a_full_queue_accepts_audio(chunk):
+    engine = Engine.__new__(Engine)
+    engine.streaming_playback_manager = _StreamOwnershipStub()
+    blocked = asyncio.Event()
+
+    class FullQueue(asyncio.Queue):
+        def put_nowait(self, value):
+            try:
+                return super().put_nowait(value)
+            except asyncio.QueueFull:
+                blocked.set()
+                raise
+
+    queue = FullQueue(maxsize=1)
+    queue.put_nowait(b"previous-audio")
+    current = True
+    put = asyncio.create_task(engine._put_pipeline_stream_chunk(
+        "call-tool", "stream-1", queue, chunk, owner_check=lambda: current,
+    ))
+    await asyncio.wait_for(blocked.wait(), timeout=0.5)
+    current = False
+    assert queue.get_nowait() == b"previous-audio"
+    with pytest.raises(_PipelinePlaybackInterrupted):
+        await asyncio.wait_for(put, timeout=0.5)
+    assert queue.empty()
+
+
+@pytest.mark.asyncio
+async def test_pipeline_continuation_drains_previous_source_before_recording_new_audio(monkeypatch):
+    from src.core.models import CallSession
+    from src.core.session_store import SessionStore
+    from src.core.streaming_playback_manager import StreamingPlaybackManager
+
+    store = SessionStore()
+    session = CallSession(call_id="call-tool", caller_channel_id="call-tool")
+    await store.upsert_call(session)
+    manager = StreamingPlaybackManager(store, SimpleNamespace(), streaming_config={})
+
+    class PendingTask:
+        def done(self):
+            return False
+
+    def fake_create_task(coroutine):
+        coroutine.close()
+        return PendingTask()
+
+    monkeypatch.setattr(asyncio, "create_task", fake_create_task)
+    previous_queue = asyncio.Queue()
+    previous_queue.put_nowait(b"caller-turn-audio")
+    manager.active_streams[session.call_id] = {
+        "stream_id": "previous-stream", "streaming_task": PendingTask(),
+        "audio_source_queue": previous_queue,
+    }
+    drained = []
+
+    def finish_previous():
+        manager._cleanup_in_progress.add(session.call_id)
+        manager.active_streams.pop(session.call_id)
+        drained.append(("previous-stream", [previous_queue.get_nowait()]))
+        asyncio.get_running_loop().call_later(0.02, manager._cleanup_in_progress.discard, session.call_id)
+
+    asyncio.get_running_loop().call_soon(finish_previous)
+
+    async def stop(call_id, *, drain=False):
+        assert drain
+        info = manager.active_streams.pop(call_id)
+        source = info["audio_source_queue"]
+        drained.append((info["stream_id"], list(source._queue)))
+        while not source.empty():
+            source.get_nowait()
+        return True
+
+    monkeypatch.setattr(manager, "stop_streaming_playback", stop)
+    engine = Engine.__new__(Engine)
+    engine.streaming_playback_manager = manager
+    recorded = []
+
+    async def record():
+        info = manager.active_streams[session.call_id]
+        assert session.call_id not in manager._cleanup_in_progress
+        assert info["audio_source_queue"] is not previous_queue
+        assert info["audio_source_queue"].qsize() == 1
+        assert drained == [("previous-stream", [b"caller-turn-audio"])]
+        recorded.append(True)
+
+    stream_id = await engine._stream_pipeline_tts_text(
+        session.call_id, session,
+        SimpleNamespace(tts_adapter=_PCM16TTS(), tts_options={}),
+        "Available slots", owner_check=lambda: True, on_first_chunk=record,
+    )
+    assert stream_id != "previous-stream"
+    assert recorded == [True]
+    assert drained[-1] == (stream_id, [b"pcm16-a", b"pcm16-b", None])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changed", ["turn", "replacement"])
+async def test_fresh_pipeline_source_does_not_touch_stream_after_owner_changes(monkeypatch, changed):
+    from src.core.streaming_playback_manager import StreamingPlaybackManager
+
+    manager = StreamingPlaybackManager(SimpleNamespace(), SimpleNamespace(), streaming_config={})
+    previous = {"stream_id": "previous", "streaming_task": SimpleNamespace(done=lambda: False),
+                "audio_source_queue": asyncio.Queue()}
+    replacement = dict(previous, stream_id="replacement")
+    manager.active_streams["call-tool"] = previous
+    stop = AsyncMock()
+    monkeypatch.setattr(manager, "stop_streaming_playback", stop)
+    current = True
+
+    def change_owner():
+        nonlocal current
+        if changed == "turn":
+            current = False
+        else:
+            manager.active_streams["call-tool"] = replacement
+
+    is_active = manager.is_stream_active
+
+    def observe_previous(call_id, stream_id=None):
+        active = is_active(call_id, stream_id)
+        if manager.active_streams.get(call_id) is previous:
+            asyncio.get_running_loop().call_soon(change_owner)
+        return active
+
+    monkeypatch.setattr(manager, "is_stream_active", observe_previous)
+    result = await asyncio.wait_for(manager.start_streaming_playback(
+        "call-tool", asyncio.Queue(), reuse_existing=False, source_owner_check=lambda: current,
+    ), timeout=0.5)
+    assert result is None
+    assert manager.active_streams["call-tool"] is (previous if changed == "turn" else replacement)
+    stop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_fresh_pipeline_source_refuses_unsettled_cleanup_without_retrying_forever(monkeypatch):
+    from src.core.streaming_playback_manager import StreamingPlaybackManager
+
+    manager = StreamingPlaybackManager(SimpleNamespace(), SimpleNamespace(), streaming_config={})
+    previous = {"stream_id": "previous", "streaming_task": SimpleNamespace(done=lambda: True),
+                "audio_source_queue": asyncio.Queue()}
+    manager.active_streams["call-tool"] = previous
+    cleanup = AsyncMock()
+    monkeypatch.setattr(manager, "_cleanup_stream", cleanup)
+    result = await asyncio.wait_for(manager.start_streaming_playback(
+        "call-tool", asyncio.Queue(), reuse_existing=False,
+    ), timeout=0.5)
+    assert result is None
+    cleanup.assert_awaited_once_with("call-tool", "previous")
+    assert manager.active_streams["call-tool"] is previous
 
 
 def test_pipeline_terminal_fallback_matches_first_live_farewell():
@@ -857,7 +1015,14 @@ async def test_pipeline_runner_lifecycle(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(monkeypatch):
+@pytest.mark.parametrize("tool_name", ["transcript_tool", "search_knowledge"])
+async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(monkeypatch, tmp_path, tool_name):
+    from unittest.mock import Mock
+    from src.engine import logger
+
+    log_info = Mock(wraps=logger.info)
+    monkeypatch.setattr(logger, "info", log_info)
+    private = "The private chartreuse pickup receipt is inside the desk."
     config_data = {
         "default_provider": "local",
         "providers": {"local": {"enabled": True}},
@@ -876,7 +1041,8 @@ async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(m
     engine = Engine(AppConfig(**config_data))
     engine.pipeline_orchestrator._started = True
     stt = _ResultStreamingStubSTT()
-    llm = _ToolOnlyThenTextLLM()
+    answer = private if tool_name == "search_knowledge" else "Done"
+    llm = _ToolOnlyThenTextLLM(tool_name, {"query": "chartreuse pickup"} if tool_name == "search_knowledge" else {}, answer)
     resolution = _StubResolution(
         stt_adapter=stt,
         stt_options={"streaming": True, "chunk_ms": 80},
@@ -894,7 +1060,7 @@ async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(m
         lambda *args, **kwargs: SimpleNamespace(
             prompt=None,
             greeting=None,
-            tools=["transcript_tool"],
+            tools=[tool_name],
             in_call_http_tools={},
             disable_global_in_call_tools=[],
         ),
@@ -907,9 +1073,22 @@ async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(m
     session = CallSession(call_id=call_id, caller_channel_id=call_id)
     session.pipeline_name = "tool_only"
     session.context_name = "tool-context"
-    session.allowed_tools = ["transcript_tool"]
+    session.allowed_tools = [tool_name]
     registry = ToolRegistry.isolated()
-    registry.register_instance(_TranscriptTool())
+    if tool_name == "search_knowledge":
+        from src.knowledge.fts import FTSBackend
+        from src.knowledge.passages import split
+        from src.knowledge.vault import layout, read_note
+        from src.tools.business.search_knowledge import SearchKnowledgeTool
+
+        paths = layout(data_dir=tmp_path)
+        (paths.vault / "Desk").mkdir(parents=True)
+        (paths.vault / "Desk" / "Hours.md").write_text("# Hours\n" + private)
+        note = read_note("Desk/Hours.md", data_dir=tmp_path)
+        FTSBackend(paths.index).index_note(note, split(note))
+        registry.register_instance(SearchKnowledgeTool(["Desk"], data_dir=tmp_path))
+    else:
+        registry.register_instance(_TranscriptTool())
     session.tool_runtime_registry = registry
     await engine.session_store.upsert_call(session)
 
@@ -920,12 +1099,18 @@ async def test_pipeline_tool_only_turn_keeps_persisted_history_transcript_only(m
 
     assert [entry["role"] for entry in session.conversation_history] == ["user", "assistant"]
     assert session.conversation_history[0]["content"] == "please run the tool"
-    assert session.conversation_history[1]["content"] == "Done"
+    assert session.conversation_history[1]["content"] == answer
     assert all(entry.get("content") != "(tool execution)" for entry in session.conversation_history)
     assert all("tool_calls" not in entry and "tool_call_id" not in entry for entry in session.conversation_history)
     assert session.tool_calls[0]["tool_call_id"] == "pipeline-tool-1"
 
     await engine._cleanup_call(call_id)
+    assert private not in str(log_info.call_args_list)
+    logged = next(c.kwargs for c in log_info.call_args_list if c.args == ("Tool execution result",))
+    assert logged["tool"] == tool_name and logged["status"] == "success"
+    assert logged["result_fields"] > 0
+    if tool_name == "search_knowledge":
+        assert logged["passages"] == 1
 
 
 @pytest.mark.asyncio
@@ -1699,3 +1884,157 @@ async def test_pipeline_terminal_tool_routes_captured_survey_after_farewell(monk
         assert session.completion_action['audio_drained'] is drained
     finally:
         await engine._cleanup_call(session.call_id)
+
+
+class _SpeakingTool(_TranscriptTool):
+    def __init__(self, speak):
+        self.speak = speak
+
+    async def execute(self, parameters, context):
+        result = {"status": "success", "message": '{"ok": true}'}
+        if self.speak is not None:
+            result["speak"] = self.speak
+        return result
+
+
+class _TextRecordingTTS(TTSComponent):
+    def __init__(self):
+        self.texts = []
+
+    async def synthesize(self, call_id, text, options):
+        self.texts.append(text)
+        if False:
+            yield b""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("speak", ["Your booking is confirmed for 3 pm.", None, "   "])
+async def test_pipeline_tool_speak_text_is_said_verbatim_without_continuation(monkeypatch, speak):
+    """A tool result carrying "speak" is said as is; the LLM is not asked for a follow-up turn."""
+    engine = Engine(AppConfig(
+        default_provider="local",
+        providers={"local": {"enabled": True}},
+        asterisk={"host": "127.0.0.1", "username": "u", "password": "p"},
+        llm={"initial_greeting": "", "prompt": "You are helpful", "model": "gpt-4o"},
+        pipelines={"speak": {}},
+        active_pipeline="speak",
+        audio_transport="audiosocket",
+    ))
+    engine.pipeline_orchestrator._started = True
+    stt = _ResultStreamingStubSTT()
+    llm = _ToolOnlyThenTextLLM()
+    tts = _TextRecordingTTS()
+    resolution = _StubResolution(
+        stt_adapter=stt,
+        stt_options={"streaming": True, "chunk_ms": 80},
+        llm_adapter=llm,
+        tts_adapter=tts,
+    )
+    monkeypatch.setattr(engine.pipeline_orchestrator, "get_pipeline", lambda *args, **kwargs: resolution)
+    monkeypatch.setattr(
+        engine.transport_orchestrator,
+        "get_context_config",
+        lambda *args, **kwargs: SimpleNamespace(
+            prompt=None, greeting=None, tools=["transcript_tool"],
+            in_call_http_tools={}, disable_global_in_call_tools=[],
+        ),
+    )
+    engine.ari_client.set_channel_var = AsyncMock(return_value=True)
+
+    from src.core.models import CallSession
+
+    call_id = "call-tool-speak"
+    session = CallSession(call_id=call_id, caller_channel_id=call_id)
+    session.pipeline_name = "speak"
+    session.context_name = "tool-context"
+    session.allowed_tools = ["transcript_tool"]
+    registry = ToolRegistry.isolated()
+    registry.register_instance(_SpeakingTool(speak))
+    session.tool_runtime_registry = registry
+    await engine.session_store.upsert_call(session)
+    try:
+        await engine._ensure_pipeline_runner(session, forced=True)
+        await asyncio.wait_for(stt.started.wait(), timeout=2)
+        await stt.results.put("book me in for three")
+        expected = speak.strip() if speak and speak.strip() else "Done"
+        for _ in range(200):
+            if len(session.conversation_history) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        assert [entry["content"] for entry in session.conversation_history] == ["book me in for three", expected]
+        assert llm.calls == (1 if expected != "Done" else 2)
+        assert tts.texts == [expected]
+    finally:
+        await engine._cleanup_call(call_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_ringback_handoff_precedes_channel_write(monkeypatch, disconnect):
+    from src.core.models import CallSession
+
+    engine = _failure_test_engine(monkeypatch, _StubTTS())
+    engine.pipeline_orchestrator._started = True
+    engine.config.barge_in.pipeline_talk_detect_enabled = True
+    engine.ari_client.stop_playback = AsyncMock(return_value=True)
+    session = CallSession(call_id="tone", caller_channel_id="tone")
+    session.pipeline_name = "test"
+    session.connection_audio_playback_id = "ring"
+    await engine.session_store.upsert_call(session)
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def slow_write(*args):
+        started.set()
+        await release.wait()
+        return True
+
+    engine.ari_client.set_channel_var = AsyncMock(side_effect=slow_write)
+    engine._pipeline_runner = AsyncMock()
+    await asyncio.wait_for(engine._ensure_pipeline_runner(session), 0.5)
+    await engine._pipeline_tasks["tone"]
+    engine.ari_client.set_channel_var.assert_not_called()
+    await engine._enable_pipeline_talk_detect(session)
+    await engine._stop_connection_audio(session, reason="first-pipeline-greeting-audio")
+    await asyncio.wait_for(started.wait(), 0.5)
+    await engine._enable_pipeline_talk_detect(session)
+    engine.ari_client.set_channel_var.assert_awaited_once()
+    tasks = list(engine._call_bg_tasks["tone"])
+    if disconnect:
+        session.cleanup_in_progress = True
+    release.set()
+    await asyncio.gather(*tasks)
+    assert bool(session.vad_state["pipeline_talk_detect"].get("enabled")) is not disconnect
+    assert "enabling" not in session.vad_state["pipeline_talk_detect"]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_file_greeting_converts_wideband(monkeypatch):
+    from src.core.models import CallSession
+
+    class Wideband(_StubTTS):
+        async def synthesize(self, call_id, text, options):
+            yield b"\x10\x01" * 1600
+
+    engine = _failure_test_engine(monkeypatch, Wideband())
+    engine.config.downstream_mode = "file"
+    engine.streaming_playback_manager.cleanup_call = AsyncMock()
+    engine.ari_client.set_channel_var = AsyncMock(return_value=True)
+    engine.pipeline_orchestrator._started = True
+    resolution = engine.pipeline_orchestrator.get_pipeline("test")
+    resolution.tts_options["format"] = {"encoding": "linear16", "sample_rate": 16000}
+    played = asyncio.Queue()
+
+    async def play(call_id, audio, kind):
+        await played.put((kind, len(audio)))
+        return "id"
+
+    engine.playback_manager.play_audio = play
+    session = CallSession(call_id="wide", caller_channel_id="wide")
+    session.pipeline_name = "test"
+    await engine.session_store.upsert_call(session)
+    await engine._ensure_pipeline_runner(session, forced=True)
+    try:
+        assert await asyncio.wait_for(played.get(), 2) == ("pipeline-tts-greeting", 800)
+    finally:
+        await engine._cleanup_call("wide")

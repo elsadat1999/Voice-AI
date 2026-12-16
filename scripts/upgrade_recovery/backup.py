@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 sys.dont_write_bytecode = True
@@ -36,6 +37,99 @@ _SELECTORS = (
     "COMPOSE_PROFILES",
     "COMPOSE_PATH_SEPARATOR",
 )
+
+
+_PROC_ROOT = Path('/proc')
+
+
+def _proc_comm(path):
+    with path.open('r') as stream:
+        value = stream.read(65)
+    if len(value) > 64:
+        raise ValueError('Unbounded process name')
+    return value.strip()
+
+
+def _listener_inode(path):
+    with (_PROC_ROOT / 'net/unix').open('r') as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError('Unbounded Unix socket table')
+    lines = raw.splitlines()
+    if not lines or lines[0].split() != ['Num','RefCount','Protocol','Flags','Type','St','Inode','Path']:
+        raise ValueError('Invalid Unix socket table')
+    selected = str(path.resolve(strict=True))
+    matches = []
+    for line in lines[1:]:
+        fields = line.split(None, 7)
+        if (len(fields) not in (7, 8) or not re.fullmatch(r'[0-9a-fA-F]+:', fields[0])
+                or any(not re.fullmatch(r'[0-9a-fA-F]{8}', value) for value in fields[1:4])
+                or not re.fullmatch(r'[0-9a-fA-F]{4}', fields[4])
+                or not re.fullmatch(r'[0-9a-fA-F]{2}', fields[5])
+                or not re.fullmatch(r'[0-9]{1,20}', fields[6])):
+            raise ValueError('Invalid Unix socket entry')
+        if (len(fields) == 8 and fields[7].startswith('/')
+                and os.path.realpath(fields[7]) == selected
+                and int(fields[2], 16) == 0 and int(fields[3], 16) & 0x10000
+                and int(fields[4], 16) == 1 and int(fields[5], 16) == 1):
+            matches.append(fields[6])
+    if len(matches) != 1 or int(matches[0]) <= 0:
+        raise ValueError('Ambiguous Unix listener')
+    return matches[0]
+
+
+def _dockerd_peer_pid(path, pid, uid):
+    """Keep direct peers; prove PID1 socket activation by the kernel listener inode."""
+    try:
+        if type(pid) is not int or pid <= 0:
+            raise ValueError('Invalid peer')
+        comm = _proc_comm(_PROC_ROOT / str(pid) / 'comm')
+        if comm == 'dockerd':
+            return pid
+        if pid != 1 or uid != 0 or comm != 'systemd':
+            raise ValueError('Foreign peer')
+        # Filesystem inode only witnesses pathname replacement; it is NEVER
+        # compared with the kernel socket inode from /proc/net/unix.
+        before = path.stat()
+        canonical = str(path.resolve(strict=True))
+        inode = _listener_inode(path)
+        holders = {}
+        deadline = time.monotonic() + 3
+        with os.scandir(str(_PROC_ROOT)) as processes:
+            for count, entry in enumerate(processes):
+                if count >= 65536 or time.monotonic() > deadline:
+                    raise ValueError('Process observation exceeded bounds')
+                if not re.fullmatch(r'[1-9][0-9]{0,9}', entry.name) or not entry.is_dir(follow_symlinks=False):
+                    continue
+                process = Path(entry.path)
+                try:
+                    if _proc_comm(process / 'comm') != 'dockerd':
+                        continue
+                    with os.scandir(str(process / 'fd')) as files:
+                        for number, descriptor in enumerate(files):
+                            if number >= 65536 or time.monotonic() > deadline:
+                                raise ValueError('Descriptor observation exceeded bounds')
+                            try:
+                                link = os.readlink(descriptor.path)
+                            except FileNotFoundError:
+                                continue
+                            if link == 'socket:[' + inode + ']':
+                                holders[int(entry.name)] = Path(descriptor.path)
+                except FileNotFoundError:
+                    continue
+        if len(holders) != 1:
+            raise ValueError('Ambiguous dockerd holder')
+        daemon_pid, descriptor = next(iter(holders.items()))
+        after = path.stat()
+        if (str(path.resolve(strict=True)) != canonical
+                or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
+                or _listener_inode(path) != inode
+                or _proc_comm(_PROC_ROOT / str(daemon_pid) / 'comm') != 'dockerd'
+                or os.readlink(str(descriptor)) != 'socket:[' + inode + ']'):
+            raise ValueError('Socket ownership changed')
+        return daemon_pid
+    except (OSError, ValueError):
+        raise common.Refused('The selected socket is a forwarder/proxy, not a proven local Docker daemon.') from None
 
 
 class Runtime:
@@ -64,7 +158,7 @@ class Runtime:
                 or type(self._daemon_pid) is not int or self._daemon_pid <= 0):
             raise backup_receipt.Unavailable()
         # Docker State.Pid is meaningful here only in the caller's PID namespace.
-        # This daemon PID came from the existing local socket SO_PEERCRED proof.
+        # This daemon PID came from the local peer or proven inherited-listener holder.
         try:
             caller_ns = os.readlink("/proc/self/ns/pid")
             daemon_ns = os.readlink("/proc/" + str(self._daemon_pid) + "/ns/pid")
@@ -161,11 +255,7 @@ class Runtime:
                     socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")
                 ),
             )
-        if Path("/proc/{}/comm".format(pid)).read_text().strip() != "dockerd":
-            raise common.Refused(
-                "The selected socket is a forwarder/proxy, not a proven local Docker daemon."
-            )
-        self._daemon_pid = pid
+        self._daemon_pid = _dockerd_peer_pid(path, pid, uid)
         self.host = host
         info = self.docker_json("info", "--format", "{{json .}}")
         if (
@@ -258,6 +348,7 @@ class Runtime:
         files = None
         services = []
         volumes = {}
+        verified_restored = {}
         orphan_rows = []
         for row in containers:
             labels = row.get("Config", {}).get("Labels") or {}
@@ -396,7 +487,18 @@ class Runtime:
                     namespace_dependencies=sorted(namespace_dependencies),
                 )
             )
-            inspect_mounts(self, install, row, volumes, host)
+            inspect_mounts(
+                self,
+                install,
+                row,
+                volumes,
+                host,
+                identity=identity,
+                daemon_id=daemon_id,
+                project=project,
+                config=config,
+                verified_restored=verified_restored,
+            )
         if len({row["name"] for row in services}) != len(services):
             raise common.Refused(
                 "Duplicate service containers require a reviewed recovery plan."
@@ -459,7 +561,16 @@ class Runtime:
         check_other_writers(self, plan)
         for volume in plan["volumes"]:
             declaration = (config.get("volumes") or {}).get(volume["logical"]) or {}
-            if not isinstance(declaration, dict) or declaration.get("external"):
+            if not isinstance(declaration, dict):
+                raise common.Refused(
+                    "External volume ownership requires a separate reviewed recovery mapping."
+                )
+            if declaration.get("external") and (
+                verified_restored.get(volume["logical"]) != volume["original_name"]
+                or declaration.get("name") != volume["original_name"]
+                or declaration.get("external") is not True
+                or set(declaration) - {"name", "external"}
+            ):
                 raise common.Refused(
                     "External volume ownership requires a separate reviewed recovery mapping."
                 )
@@ -988,17 +1099,169 @@ def preserved_stopped(
     # Only inspect separate volume metadata once the exact historical binding matched.
     for row, recorded_files in orphan_rows:
         inspected_volumes = {}
-        inspect_mounts(runtime, install, row, inspected_volumes, host)
+        inspect_mounts(
+            runtime,
+            install,
+            row,
+            inspected_volumes,
+            host,
+            identity=identity,
+            daemon_id=daemon_id,
+            project=project,
+        )
     return sorted(wanted.values(), key=lambda row: row["name"])
 
 
-def inspect_mounts(runtime, install, container, volumes, host):
+def verified_restored_volume(
+    install,
+    identity,
+    host,
+    daemon_id,
+    project,
+    actual,
+    labels,
+    config=None,
+    service_name=None,
+    destination=None,
+):
+    """Prove a remapped recovery volume against the installed project and completed restore."""
+    if not (identity and host and daemon_id and project):
+        return None
+    attempt = labels.get("ava.recovery")
+    if not isinstance(attempt, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,128}", attempt
+    ):
+        return None
+    prefix = "ava-recovery-" + attempt + "-"
+    if not actual.startswith(prefix):
+        return None
+    logical_from_name = actual[len(prefix) :]
+    if not _NAME.fullmatch(logical_from_name):
+        return None
+    if labels.get("com.docker.compose.project") not in (None, project):
+        return None
+    if labels.get("com.docker.compose.volume") not in (None, logical_from_name):
+        return None
+    directory = install.parent / (".ava-restore-" + attempt)
+    try:
+        owners = {0, os.geteuid(), install.stat().st_uid}
+        info = directory.lstat()
+        if (
+            directory.parent != install.parent
+            or directory.is_symlink()
+            or not stat.S_ISDIR(info.st_mode)
+            or stat.S_IMODE(info.st_mode) & 0o077
+            or info.st_uid not in owners
+        ):
+            return None
+        paths = {key: directory / (key + ".json") for key in ("transaction", "result")}
+        if any(
+            path.is_symlink()
+            or not path.is_file()
+            or path.stat().st_uid != info.st_uid
+            or path.stat().st_nlink != 1
+            or stat.S_IMODE(path.stat().st_mode) & 0o077
+            for path in paths.values()
+        ):
+            return None
+        transaction = common.read_json(paths["transaction"], 8 * 1024 * 1024)
+        result = common.read_json(paths["result"], 8 * 1024 * 1024)
+    except (OSError, common.Refused, ValueError, TypeError):
+        return None
+    post = directory / "post-upgrade"
+    if (
+        not isinstance(transaction, dict)
+        or not isinstance(result, dict)
+        or transaction.get("phase") != "restored"
+        or transaction.get("installation") != str(install)
+        or transaction.get("source_sha") != identity["sha"]
+        or transaction.get("preserved_post_upgrade") != str(post)
+        or result.get("state") != "restored"
+        or result.get("writes_performed") is not True
+        or result.get("source_sha") != identity["sha"]
+        or result.get("preserved_post_upgrade") != str(post)
+        or result.get("recovery_directory") != str(directory)
+    ):
+        return None
+    binding = transaction.get("post_upgrade_binding")
+    setup = binding.get("installation") if isinstance(binding, dict) else None
+    if (
+        not isinstance(setup, dict)
+        or setup.get("path") != str(install)
+        or setup.get("project") != project
+        or setup.get("docker_host") != host
+        or setup.get("daemon_id") != daemon_id
+    ):
+        return None
+    new_volumes = transaction.get("new_volumes")
+    volume_mapping = result.get("volume_mapping")
+    # Restore journals each physical name before creation. The complete result
+    # must agree with that journal, including volumes on stopped services.
+    if (
+        not isinstance(new_volumes, list)
+        or not isinstance(volume_mapping, dict)
+        or len(new_volumes) != len(volume_mapping)
+        or not all(isinstance(name, str) for name in new_volumes)
+        or any(not _NAME.fullmatch(key) or value != prefix + key
+               for key, value in volume_mapping.items())
+        or set(new_volumes) != set(volume_mapping.values())
+        or volume_mapping.get(logical_from_name) != actual
+    ):
+        return None
+    logical = logical_from_name
+    if config is not None:
+        config_volumes = config.get("volumes") or {}
+        vol_def = config_volumes.get(logical)
+        if (
+            not isinstance(vol_def, dict)
+            or set(vol_def) - {"name", "external"}
+            or vol_def.get("name") != actual
+            or vol_def.get("external") is not True
+        ):
+            return None
+        if not service_name or not destination:
+            return None
+        svc_cfg = (config.get("services") or {}).get(service_name) or {}
+        svc_mounts = [
+            m
+            for m in (svc_cfg.get("volumes") or [])
+            if isinstance(m, dict)
+            and m.get("type") == "volume"
+            and m.get("target") == destination
+        ]
+        if len(svc_mounts) != 1 or svc_mounts[0].get("source") != logical:
+            return None
+    return logical
+
+
+def inspect_mounts(
+    runtime,
+    install,
+    container,
+    volumes,
+    host,
+    identity=None,
+    daemon_id=None,
+    project=None,
+    config=None,
+    verified_restored=None,
+):
     mounts = container.get("Mounts") or []
+    if any(
+        not isinstance(m, dict)
+        or not isinstance(m.get("Destination"), str)
+        or not m["Destination"].startswith("/")
+        for m in mounts
+    ):
+        raise common.Refused("Mounted storage has no verified destination.")
     destinations = [Path(m["Destination"]) for m in mounts]
     if any(a != b and common.inside(a, b) for a in destinations for b in destinations):
         raise common.Refused(
             "Nested container mounts need a separate reviewed storage plan."
         )
+    container_labels = container.get("Config", {}).get("Labels") or {}
+    container_project = container_labels.get("com.docker.compose.project")
+    service_name = container_labels.get("com.docker.compose.service")
     for mount in mounts:
         kind = mount.get("Type")
         if kind == "volume":
@@ -1011,19 +1274,58 @@ def inspect_mounts(runtime, install, container, volumes, host):
             if not isinstance(found, list) or len(found) != 1:
                 raise common.Refused("The actual volume could not be inspected.")
             found = found[0]
-            logical = (found.get("Labels") or {}).get("com.docker.compose.volume")
-            if (
-                found.get("Driver") != "local"
-                or found.get("Options")
-                or not _NAME.fullmatch(logical or "")
-                or (found.get("Labels") or {}).get("com.docker.compose.project")
-                != (container.get("Config", {}).get("Labels") or {}).get(
-                    "com.docker.compose.project"
-                )
-            ):
+            vol_labels = found.get("Labels") or {}
+            if found.get("Driver") != "local" or found.get("Options"):
                 raise common.Refused(
                     "Non-local or custom volume storage needs a separate recovery procedure."
                 )
+            logical = vol_labels.get("com.docker.compose.volume")
+            if (
+                not _NAME.fullmatch(logical or "")
+                or vol_labels.get("com.docker.compose.project") != container_project
+            ):
+                logical = verified_restored_volume(
+                    install,
+                    identity,
+                    host,
+                    daemon_id,
+                    project or container_project,
+                    actual,
+                    vol_labels,
+                    config=config,
+                    service_name=service_name,
+                    destination=mount.get("Destination"),
+                )
+                if not logical:
+                    raise common.Refused(
+                        "Non-local or custom volume storage needs a separate recovery procedure."
+                    )
+                if verified_restored is not None:
+                    verified_restored[logical] = actual
+            elif (
+                verified_restored is not None
+                and vol_labels.get("ava.recovery")
+                and isinstance((config or {}).get("volumes"), dict)
+                and isinstance(((config or {}).get("volumes") or {}).get(logical), dict)
+                and ((config or {}).get("volumes") or {}).get(logical, {}).get("external")
+            ):
+                verified = verified_restored_volume(
+                    install,
+                    identity,
+                    host,
+                    daemon_id,
+                    project or container_project,
+                    actual,
+                    vol_labels,
+                    config=config,
+                    service_name=service_name,
+                    destination=mount.get("Destination"),
+                )
+                if verified != logical:
+                    raise common.Refused(
+                        "External recovery mount does not match the verified restore."
+                    )
+                verified_restored[logical] = actual
             if logical in volumes and volumes[logical]["original_name"] != actual:
                 raise common.Refused("Ambiguous logical volume mapping.")
             volumes[logical] = {

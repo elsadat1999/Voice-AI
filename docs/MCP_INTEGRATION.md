@@ -2,6 +2,8 @@
 **Status**: Shipped (v4.5.2+)  
 **Scope**: `ai_engine` (`src/`) tool calling + provider adapters + config + Admin UI
 
+For setup, credential ownership and a first read-only test, see [Connect an MCP tool server](tool-integration-setup.md#connect-an-mcp-tool-server).
+
 This document describes how AVA integrates Model Context Protocol (MCP) tools into the existing unified tool calling system. It is written to match the repo’s current architecture (ToolRegistry, per-Agent tool lists, provider adapters, SessionStore) and to support safe testing on a development server without impacting production baselines.
 
 ## Goals
@@ -85,7 +87,11 @@ closed before connecting; unrelated servers and the engine remain available.
 Keep header values quoted and flow-style environment references quoted so the
 raw YAML remains parseable.
 
-Existing stdio servers and Agent tool filtering remain unchanged. The test
+A stdio server receives its configured `env` map and the process environment needed
+to launch the executable (path, home, locale and temporary directories). Supply
+any required upstream credential explicitly in that server's `env`, for example
+`UPSTREAM_TOKEN: "${UPSTREAM_TOKEN}"`. Other engine credentials stay in the parent
+process. The test
 endpoint in the Admin UI can perform discovery only; it does not prove a tool's
 side effects, a caller-heard response, or live-call readiness.
 
@@ -163,6 +169,69 @@ mcp:
       url: http://192.0.2.10:8097/mcp
       share_error_text: true
 ```
+
+## Speaking a Tool's Own Words
+
+After a tool call, a modular pipeline normally asks the LLM for a follow-up reply that uses the result. For a
+tool whose server already writes the caller-facing sentence ("Thanks, that code is accepted."), that extra
+model round trip only adds delay, and a small local model may reword or drop the sentence. A server can opt in
+with `speak_field`: when a successful result has that field (a dotted path, looked up in the result's
+`structuredContent` or in JSON returned as a text block) and it is a non-empty string, the pipeline says it
+word for word, records it as the assistant's reply, and skips the follow-up LLM request.
+
+Results without the field, error results, and terminal tools (transfer, hangup) behave as before, so the server
+decides per result. Full-agent providers (OpenAI Realtime, Deepgram, Google Live and others) ignore the field.
+The text goes to the caller as written, apart from collapsing whitespace, dropping control characters and a
+300-character cap: only enable this for servers that write conversation-ready text.
+
+`speak_field` is not `speech_field`. `speech_field` picks the field that becomes the tool result the LLM reads,
+and the LLM still writes the reply. `speak_field` marks text the caller hears word for word, without that LLM
+reply.
+
+```yaml
+mcp:
+  servers:
+    bookings:
+      transport: streamable_http
+      url: http://127.0.0.1:8097/mcp
+      speak_field: speak
+```
+
+A matching tool result:
+
+```json
+{"ok": true, "speak": "You're booked in for 3 pm on Tuesday."}
+```
+
+### Tools Called From a Follow-up Reply
+
+The follow-up request after a tool result uses the call's own Agent prompt and tool list, not the pipeline or
+global LLM defaults. If that reply calls another tool, the tool must be on the same Agent tool list (others are
+recorded as `blocked` and not run), and its result is handled like the first one: a successful `speak` is said
+word for word, otherwise the result goes back to the model, which may call one more tool. Transfers and hangups
+from a follow-up keep their usual handling, and a follow-up `hangup_call` gets the same end-of-call intent check
+(hangup guardrail) as one from the caller's turn.
+
+When a follow-up requests several tools together, the engine runs them in order and sends their results
+back together before asking the model for another action. A successful direct reply is spoken once and
+kept in the transcript. Its raw payload stays out of later requests. A terminal action ends the turn.
+Within the turn, a repeated tool-call ID does not run again. Distinct IDs represent separate requests.
+This check does not deduplicate business operations across turns or restarts.
+
+Each tool from the caller's turn allows at most three follow-up tool runs. At the limit, the model
+receives the completed results with tools disabled. Further requests are recorded as `blocked`.
+The engine withholds any reply that announces a blocked or repeated action. If the model returns
+only disallowed calls or a hangup without the required caller intent, the engine asks once for a
+text answer with tools disabled. A further tool request cannot execute or trigger another attempt.
+
+If a follow-up raises an exception, the engine reports the outcome as unknown. It skips the remaining
+calls in that batch, returns earlier results and the uncertainty to the model with tools disabled,
+and never retries the action. The caller may need to check whether a write took effect.
+
+New caller speech, a change of session or cleanup stops further dispatch and playback. The engine
+keeps completed outcomes in the original call's tool history. A follow-up waits for the previous
+audio stream to drain before using a fresh playback queue. If a tool finishes while the engine is
+preparing a waiting message, it skips that announcement.
 
 ## Slow Response Announcements
 
@@ -269,6 +338,39 @@ contexts:
 Rule:
 
 - The selected Agent's tool list must contain the **exposed tool names** (the provider-safe names).
+
+## Call Context for MCP Servers (opt-in)
+
+Tool arguments are written by the LLM, so a server can't rely on them for anything that depends on *which*
+call it is (per-call state, caller ID checks, "did the caller actually say this name?"). Set
+`send_call_context: true` on a server you trust with call data and the engine sends its own view of the call
+with every `tools/call`, as MCP request metadata (`params._meta`), never as arguments:
+
+```yaml
+mcp:
+  servers:
+    frontdesk:
+      transport: streamable_http
+      url: http://127.0.0.1:8097/mcp
+      headers:
+        Authorization: "Bearer ${MCP_FRONTDESK_TOKEN}"
+      send_call_context: true
+```
+
+```json
+"_meta": {"ava/call": {"call_id": "1700000000.42", "caller_number": "+15555550123", "caller_name": "",
+                       "called_number": "200", "agent": "receptionist",
+                       "heard": ["Is Jordan there?", "My name is Casey Morgan."]}}
+```
+
+- `call_id`, `caller_number`, `caller_name`, `called_number`: from the Asterisk channel, as in the template
+  variables below. `agent`: the selected Agent slug.
+- `heard`: the caller's own final transcripts on this call (not the agent's replies), oldest first, at most 30.
+- Off by default; servers without it receive exactly what they did before. Works for stdio and Streamable HTTP.
+  Python SDK servers read it from `ctx.request_context.meta`.
+- The metadata is personal data (caller ID and what the caller said). Enable it only for servers you operate
+  or trust with it, over stdio or an authenticated, private Streamable HTTP endpoint. The engine logs a
+  startup warning when it is on for a plain `http://` URL whose host is not a loopback address.
 
 ## Template Variables for Prompts
 

@@ -27,7 +27,9 @@ from websockets.exceptions import ConnectionClosedError, ConnectionClosedOK
 from structlog import get_logger
 from prometheus_client import Gauge, Info
 
+from .realtime_stage import RealtimeStageTurn
 from .base import AIProviderInterface, ProviderCapabilities
+from src.core.transcript_log import append_history
 from ..audio import (
     convert_pcm16le_to_target_format,
     mulaw_to_pcm16le,
@@ -80,6 +82,16 @@ _OPENAI_SESSION_AUDIO_INFO = Info(
 from ..utils.voice_catalog import OPENAI_GA_VOICES  # noqa: E402  (re-exported)
 
 
+class _SessionRejected(RuntimeError):
+    """Provider rejected the handshake before any caller data was sent."""
+
+
+class _ModelUnavailable(_SessionRejected):
+    def __init__(self):
+        super().__init__("OpenAI Realtime model unavailable (model_not_found). "
+                         "Select a Realtime model available to this project in Providers.")
+
+
 class OpenAIRealtimeProvider(AIProviderInterface):
     """
     OpenAI Realtime provider using server-side WebSocket transport.
@@ -92,6 +104,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
        emitted as AgentAudio / AgentAudioDone events.
     4. stop_session() -> closes the WebSocket and cancels background tasks.
     """
+    transcript_capability = "finals"
 
     def __init__(
         self,
@@ -102,6 +115,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         super().__init__(on_event)
         self.set_provider_identity(provider_key="openai_realtime", provider_kind="openai_realtime")
         self.config = config
+        self._session_model: Optional[str] = None
         self.websocket: Optional[ClientConnection] = None
         self._receive_task: Optional[asyncio.Task] = None
         self._keepalive_task: Optional[asyncio.Task] = None
@@ -117,6 +131,8 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         self._call_id: Optional[str] = None
         self._session_voice: Optional[str] = None  # Per-call voice override from agent/context
         self._pending_response: bool = False
+        self._stage_buffer_purpose = None
+        self._stage_turn = RealtimeStageTurn()
         self._current_response_id: Optional[str] = None  # Track active response for cancellation
         self._greeting_response_id: Optional[str] = None  # Track greeting to protect from barge-in
         self._greeting_completed: bool = False  # Track if greeting has finished
@@ -417,6 +433,8 @@ class OpenAIRealtimeProvider(AIProviderInterface):
 
         await self.stop_session()
         self._call_id = call_id
+        self._stage_buffer_purpose = None
+        self._stage_turn = RealtimeStageTurn()
         self._pending_response = False
         self._in_audio_burst = False
         self._current_response_id = None
@@ -449,7 +467,6 @@ class OpenAIRealtimeProvider(AIProviderInterface):
 
         self._reset_output_meter()
 
-        url = self._build_ws_url()
         use_beta = getattr(self.config, 'api_version', 'ga').lower() == 'beta'
         self._warn_if_beta_deprecated(call_id)
         headers = [
@@ -462,55 +479,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         if self.config.project_id:
             headers.append(("OpenAI-Project", self.config.project_id))
 
-        logger.info("Connecting to OpenAI Realtime", url=url, call_id=call_id, api_version="beta" if use_beta else "ga")
-        try:
-            self.websocket = await connect_with_recovery(
-                lambda timeout: websockets.connect(url, additional_headers=headers, open_timeout=timeout),
-                self.config, provider=self.provider_event_name(), call_id=call_id,
-            )
-        except Exception:
-            logger.error("Failed to connect to OpenAI Realtime", call_id=call_id, exc_info=True)
-            raise
-
-        # CRITICAL FIX: Wait for session.created before configuring (per OpenAI docs)
-        # "The server sends session.created as the first inbound message.
-        # session.update sent before session.created is ignored."
-        logger.debug("Waiting for session.created from OpenAI...", call_id=call_id)
-        try:
-            first_message = await asyncio.wait_for(
-                self.websocket.recv(),
-                timeout=5.0
-            )
-            first_event = json.loads(first_message)
-            
-            if first_event.get("type") == "session.created":
-                session_data = first_event.get("session", {})
-                logger.info(
-                    "✅ Received session.created - session ready",
-                    call_id=call_id,
-                    session_id=session_data.get("id"),
-                    model=session_data.get("model"),
-                )
-            else:
-                logger.warning(
-                    "Unexpected first event (expected session.created)",
-                    call_id=call_id,
-                    event_type=first_event.get("type")
-                )
-        except asyncio.TimeoutError:
-            logger.error(
-                "Timeout waiting for session.created",
-                call_id=call_id
-            )
-            raise RuntimeError("OpenAI did not send session.created within 5s")
-        except Exception as exc:
-            logger.error(
-                "Error receiving session.created",
-                call_id=call_id,
-                error=str(exc),
-                exc_info=True
-            )
-            raise
+        await self._connect_initial_session(call_id, headers)
 
         # NOW send session configuration (server is ready)
         await self._send_session_update()
@@ -661,7 +630,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             
         except ConnectionClosedError:
             logger.warning("OpenAI Realtime socket closed while sending audio", call_id=self._call_id)
-            await self._reconnect_with_backoff()
+            self._schedule_reconnect()
         except Exception:
             logger.error("Failed to send audio to OpenAI Realtime", call_id=self._call_id, exc_info=True)
 
@@ -716,7 +685,11 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 }
             )
             self._pending_response = True
-            logger.info("Sent no-input announcement to OpenAI", call_id=self._call_id, text_preview=text[:80])
+            logger.info("Sent no-input announcement to OpenAI", call_id=self._call_id)
+            logger.debug(
+                "Text preview", call_id=self._call_id,
+                text_preview=text[:80],
+            )
             return True
         except Exception:
             logger.warning("Failed to send no-input announcement to OpenAI", call_id=self._call_id, exc_info=True)
@@ -933,8 +906,11 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                         logger.info(
                             "🎤 Farewell response.create sent (tools disabled)",
                             call_id=self._call_id,
-                            farewell_preview=farewell_text[:80],
                             modalities=farewell_response.get("modalities"),
+                        )
+                        logger.debug(
+                            "Farewell preview", call_id=self._call_id,
+                            farewell_preview=farewell_text[:80],
                         )
                     except Exception:
                         logger.debug("Failed to send farewell response.create", call_id=self._call_id, exc_info=True)
@@ -1026,6 +1002,11 @@ class OpenAIRealtimeProvider(AIProviderInterface):
 
         self._closing = True
         try:
+            if self._reconnect_task and self._reconnect_task is not asyncio.current_task():
+                self._reconnect_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await self._reconnect_task
+            self._reconnect_task = None
             if self._receive_task:
                 self._receive_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -1087,6 +1068,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             self.websocket = None
             self._call_id = None
             self._session_voice = None
+            self._session_model = None
             self._closing = False
             self._closed = True
             self._pending_response = False
@@ -1105,7 +1087,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         return {
             "name": "OpenAIRealtimeProvider",
             "type": "cloud",
-            "model": self.config.model,
+            "model": self._session_model or self.config.model,
             "voice": self._session_voice or self.config.voice,
             "supported_codecs": self.supported_codecs,
         }
@@ -1166,14 +1148,67 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             return ["audio"]
         return [m for m in (self.config.response_modalities or []) if m in ("audio", "text")] or ["audio"]
 
-    def _build_ws_url(self) -> str:
+    async def _require_session_created(self, ws: ClientConnection) -> None:
+        try:
+            message = await asyncio.wait_for(ws.recv(), timeout=5.0)
+        except (ConnectionClosedError, ConnectionClosedOK) as exc:
+            if exc.rcvd and exc.rcvd.reason in {"model_not_found", "invalid_request_error.model_not_found"}:
+                raise _ModelUnavailable() from None
+            raise
+        except asyncio.TimeoutError:
+            raise RuntimeError("OpenAI did not send session.created within 5s") from None
+        event = json.loads(message)
+        if event.get("type") == "session.created":
+            return
+        if event.get("type") == "error" and (event.get("error") or {}).get("code") == "model_not_found":
+            raise _ModelUnavailable()
+        # Never log the raw error payload or issue session.update on a rejected socket.
+        raise _SessionRejected("OpenAI Realtime did not accept session creation")
+
+    async def _connect_initial_session(self, call_id: str, headers: list) -> None:
+        owner = self._session_ack_event
+        models = [self.config.model]
+        if (
+            self.config.allow_mini_fallback
+            and self.config.api_version.lower() == "ga"
+            and self.config.base_url.strip().rstrip("/") == "wss://api.openai.com/v1/realtime"
+            and self.config.model in {"gpt-realtime-2", "gpt-realtime-2.1"}
+        ):
+            models.append("gpt-realtime-2.1-mini")
+
+        for model in models:
+            if self._closing or self._closed or self._session_ack_event is not owner:
+                raise asyncio.CancelledError
+            url = self._build_ws_url(model)
+            ws = await connect_with_recovery(
+                lambda timeout, target=url: websockets.connect(target, additional_headers=headers, open_timeout=timeout),
+                self.config, provider=self.provider_event_name(), call_id=call_id,
+            )
+            try:
+                await self._require_session_created(ws)
+                if self._closing or self._closed or self._session_ack_event is not owner:
+                    raise asyncio.CancelledError
+                self._session_model = model
+                self.websocket = ws
+                logger.info("OpenAI Realtime session created", call_id=call_id, fallback=model != models[0])
+                return
+            except _ModelUnavailable:
+                if model == models[-1]:
+                    raise
+                logger.warning("OpenAI model unavailable, trying opted-in mini model",
+                               call_id=call_id, model=model, fallback=models[-1])
+            finally:
+                if self.websocket is not ws:
+                    await ws.close()
+
+    def _build_ws_url(self, model: Optional[str] = None) -> str:
         base = (self.config.base_url or "").strip()
         # Fallback if unresolved placeholders exist or scheme isn't ws/wss
         if base.startswith("${") or not base.startswith(("ws://", "wss://")):
             logger.warning("Invalid OpenAI base_url in config; falling back to default", base_url=base)
             base = "wss://api.openai.com/v1/realtime"
         base = base.rstrip("/")
-        return f"{base}?model={self.config.model}"
+        return f"{base}?model={model or self._session_model or self.config.model}"
 
     def _warn_if_beta_deprecated(self, call_id: Optional[str]) -> None:
         """One-shot warning when api_version=beta is configured.
@@ -1426,6 +1461,9 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         logger.info(
             "🎤 Sending greeting response.create",
             call_id=self._call_id,
+        )
+        logger.debug(
+            "Greeting preview", call_id=self._call_id,
             greeting_preview=greeting[:50] + "..." if len(greeting) > 50 else greeting,
         )
 
@@ -1660,6 +1698,9 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             pass
         message = json.dumps(payload)
         async with self._send_lock:
+            if payload.get("type") == "response.create":
+                instructions = (payload.get("response") or {}).get("instructions") or ""
+                self._stage_turn.request("greeting" if instructions.startswith("Please greet the user with the following:") else "announcement")
             await self.websocket.send(message)
     
     async def _cancel_response(self, response_id: str):
@@ -1904,14 +1945,14 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             await self._emit_audio_done(drain=False)
             self._pending_response = False
             try:
-                if not self._closing and not self._closed and self._call_id:
-                    if not self._reconnect_task or self._reconnect_task.done():
-                        self._reconnect_task = asyncio.create_task(self._reconnect_with_backoff())
+                self._schedule_reconnect()
             except Exception:
                 logger.debug("Failed to schedule OpenAI reconnect", call_id=self._call_id, exc_info=True)
 
     async def _handle_event(self, event: Dict[str, Any]):
         event_type = event.get("type")
+        if event_type == "input_audio_buffer.committed" and event.get("item_id"):
+            self._stage_turn.request("model_reply")
         response_id = event.get("response_id") or (event.get("response") or {}).get("id")
         audio_done = event_type in {"response.output_audio.done", "response.audio.done"} or (
             event_type == "response.delta" and (event.get("delta") or {}).get("type") == "output_audio.done"
@@ -1997,6 +2038,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 self._pacer_failed = False
                 self._audio_failure_reported = False
                 self._current_response_id = response_id
+                self._stage_turn.created(response_id)
                 # Reset per-response audio tracking.
                 try:
                     self._audio_seen_response_ids.discard(response_id)
@@ -2035,7 +2077,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             if delta_type == "output_audio.delta":
                 audio_b64 = delta.get("audio")
                 if audio_b64:
-                    await self._handle_output_audio(audio_b64)
+                    await self._handle_output_audio(audio_b64, response_id=event.get("response_id"))
             elif delta_type == "output_audio.done":
                 await self._finish_audio_output(farewell_audio_complete=True)
             elif delta_type == "output_text.delta":
@@ -2055,7 +2097,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 or (delta if isinstance(delta, str) else (delta or {}).get("audio"))
             )
             if audio_b64:
-                await self._handle_output_audio(audio_b64)
+                await self._handle_output_audio(audio_b64, response_id=event.get("response_id"))
             else:
                 logger.debug("Missing audio in response.output_audio.delta", call_id=self._call_id)
             return
@@ -2074,7 +2116,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                     # SMOOTHNESS FIX: Record when audio started for interruption cooldown
                     self._response_audio_start_time = time.time()
                 
-                await self._handle_output_audio(audio_b64)
+                await self._handle_output_audio(audio_b64, response_id=event.get("response_id"))
             else:
                 logger.debug("Missing audio in response.audio.delta", call_id=self._call_id)
             return
@@ -2298,14 +2340,24 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 logger.info(
                     "📝 User transcript received",
                     call_id=self._call_id,
-                    transcript_preview=transcript[:100] if len(transcript) > 100 else transcript
+                    transcript_length=len(transcript),
                 )
-                await self._emit_transcript(transcript, is_final=True)
+                logger.debug(
+                    "Caller transcript preview", call_id=self._call_id,
+                    transcript_preview=transcript[:100],
+                )
+                await self._emit_transcript(transcript, is_final=True, role="user")
                 # Track user conversation for email tools and call history
                 await self._track_conversation("user", transcript)
             return
         
         if event_type == "conversation.item.input_audio_transcription.failed":
+            if self.on_event:
+                code = (event.get("error") or {}).get("code")
+                kind = "authentication" if code in ("invalid_api_key", "authentication_error") else (
+                    "timeout" if code in ("timeout", "request_timeout") else "provider_error"
+                )
+                await self.on_event({"type": "TranscriptionFailed", "call_id": self._call_id, "error_class": kind})
             # Transcription failed - log but don't crash
             error = event.get("error", {})
             logger.warning(
@@ -2529,7 +2581,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
 
         logger.debug("Unhandled OpenAI Realtime event", event_type=event_type)
 
-    async def _handle_output_audio(self, audio_b64: str):
+    async def _handle_output_audio(self, audio_b64: str, *, response_id: Optional[str] = None):
         if self._discarding_output or self._closing or self._closed:
             return  # Ignore in-flight audio of a cancelled/failed response.
         try:
@@ -2688,6 +2740,12 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         # immediate/transport-paced path must not accumulate a second copy.
         if self._egress_pacer_enabled:
             async with self._pacer_lock:
+                if not self._outbuf:
+                    self._stage_buffer_response_id = response_id
+                    self._stage_buffer_purpose = self._stage_turn.active_purpose if response_id and response_id == self._stage_turn.response_id else None
+                elif getattr(self, "_stage_buffer_response_id", None) != response_id:
+                    self._stage_buffer_response_id = None
+                    self._stage_buffer_purpose = None
                 self._outbuf.extend(outbound)
             await self._ensure_pacer_started()
         else:
@@ -2706,6 +2764,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                     await self.on_event(
                         {
                             "type": "AgentAudio",
+                            "stage_purpose": self._stage_turn.active_purpose if response_id and response_id == self._stage_turn.response_id else None,
                             "data": outbound,
                             "streaming_chunk": True,
                             "call_id": self._call_id,
@@ -2756,12 +2815,14 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             await self._seal_pacer_output(drain=False)
             raise RuntimeError("OpenAI pacer audio admission failed before completion")
         async with self._pacer_lock:
+            tail_response_id = getattr(self, "_stage_buffer_response_id", None)
             tail = bytes(self._outbuf)
             self._outbuf.clear()
         if tail:
             self._in_audio_burst = True
             await self.on_event({
                 "type": "AgentAudio", "call_id": self._call_id, "data": tail,
+                "stage_purpose": self._stage_turn.purpose(tail_response_id),
                 "streaming_chunk": True, "_handoff_real_audio": True,
                 "encoding": self.config.target_encoding or "slin16",
                 "sample_rate": self.config.target_sample_rate_hz,
@@ -2892,12 +2953,14 @@ class OpenAIRealtimeProvider(AIProviderInterface):
 
         return True
 
-    async def _emit_transcript(self, text: str, *, is_final: bool):
+    async def _emit_transcript(self, text: str, *, is_final: bool, role: str = "assistant", response_id: Optional[str] = None):
         if not self.on_event or not self._call_id:
             return
 
         payload = {
             "type": "Transcript",
+            "role": role,
+            "stage_purpose": self._stage_turn.purpose(response_id) if response_id else None,
             "call_id": self._call_id,
             "text": text,
             "is_final": is_final,
@@ -2935,7 +2998,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 self._assistant_transcript_buffers.get(key, "") + text
             )
             if not is_final:
-                await self._emit_transcript(text, is_final=False)
+                await self._emit_transcript(text, is_final=False, response_id=event.get("response_id"))
                 return
 
         if not is_final:
@@ -2962,11 +3025,10 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             return
         await self.handoff_transcript(self._call_id, complete, event.get("response_id") or (event.get("response") or {}).get("id") or self._current_response_id)
         await self._track_conversation("assistant", complete)
-        await self._emit_transcript(complete, is_final=True)
+        await self._emit_transcript(complete, is_final=True, response_id=event.get("response_id"))
 
     async def _track_conversation(self, role: str, text: str):
         """Track conversation turns for email tools (similar to Deepgram implementation)."""
-        import time
         
         if not self._call_id or not text:
             return
@@ -2983,11 +3045,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             session = await self._session_store.get_by_call_id(self._call_id)
             if session:
                 # Add to conversation history
-                session.conversation_history.append({
-                    "role": role,  # "user" or "assistant"
-                    "content": text,
-                    "timestamp": time.time()
-                })
+                append_history(session, role, text)
                 # Update session
                 await self._session_store.upsert_call(session)
                 logger.debug(
@@ -3008,7 +3066,10 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                         logger.warning(
                             "⚠️  AI used farewell phrase without invoking hangup_call tool",
                             call_id=self._call_id,
-                            text_preview=text[:100]
+                        )
+                        logger.debug(
+                            "Text preview", call_id=self._call_id,
+                            text_preview=text[:100],
                         )
             else:
                 logger.warning(
@@ -3044,6 +3105,11 @@ class OpenAIRealtimeProvider(AIProviderInterface):
         except asyncio.CancelledError:
             pass
 
+    def _schedule_reconnect(self) -> None:
+        if not self._closing and not self._closed and self._call_id:
+            if not self._reconnect_task or self._reconnect_task.done():
+                self._reconnect_task = asyncio.create_task(self._reconnect_with_backoff())
+
     async def _reconnect_with_backoff(self):
         call_id = self._call_id
         if not call_id:
@@ -3061,6 +3127,9 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             self._response_done_events.clear()
         except Exception:
             logger.debug("Failed to release response.done sentinels on reconnect", exc_info=True)
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            await asyncio.gather(self._keepalive_task, return_exceptions=True)
         backoff = 0.5
         for attempt in range(1, 6):
             if self._closing or self._closed:
@@ -3079,7 +3148,16 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 if self.config.project_id:
                     headers.append(("OpenAI-Project", self.config.project_id))
                 logger.info("Reconnecting to OpenAI Realtime", call_id=call_id, attempt=attempt)
-                self.websocket = await websockets.connect(url, additional_headers=headers)
+                ws = await websockets.connect(url, additional_headers=headers)
+                try:
+                    # Reconnect only to the accepted model. Never switch mid-call.
+                    await self._require_session_created(ws)
+                    if self._closing or self._closed or self._call_id != call_id:
+                        return
+                    self.websocket = ws
+                finally:
+                    if self.websocket is not ws:
+                        await ws.close()
                 # Reset minor state
                 self._pending_response = False
                 self._in_audio_burst = False
@@ -3088,21 +3166,39 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                 self._first_output_chunk_logged = False
                 self._output_resample_state = None
                 self._output_resampler_logged = False
-                # Send session update again and restart loops
-                await self._send_session_update()
+                # A failed configuration write must not leave a live socket
+                # receiving caller input during the backoff.
+                try:
+                    await self._send_session_update()
+                except BaseException:
+                    if self.websocket is ws:
+                        self.websocket = None
+                    await ws.close()
+                    raise
                 self._log_session_assumptions()
                 self._receive_task = asyncio.create_task(self._receive_loop())
                 self._keepalive_task = asyncio.create_task(self._keepalive_loop())
                 logger.info("OpenAI Realtime reconnected", call_id=call_id)
                 return
-            except Exception:
-                logger.warning("OpenAI Realtime reconnect failed", call_id=call_id, attempt=attempt, exc_info=True)
+            except Exception as exc:
+                logger.warning("OpenAI Realtime reconnect failed", call_id=call_id,
+                               attempt=attempt, error_type=type(exc).__name__)
+                if attempt == 5:
+                    break
                 try:
                     await asyncio.sleep(backoff)
                 except asyncio.CancelledError:
                     return
                 backoff = min(6.0, backoff * 2)
+        if self._closing or self._closed or self._call_id != call_id:
+            return
         logger.error("OpenAI Realtime reconnection exhausted attempts", call_id=call_id)
+        if self.on_event:
+            await self.on_event({
+                "type": "ProviderDisconnected", "call_id": call_id,
+                "provider": self.provider_event_name(), "code": None,
+                "reason": "mid_call_reconnect_exhausted",
+            })
 
     # ------------------------------------------------------------------ #
     # Metrics and session metadata helpers ------------------------------ #
@@ -3390,6 +3486,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
             while self.websocket and self.websocket.state.name == "OPEN" and self._pacer_running:
                 chunk = b""
                 async with self._pacer_lock:
+                    stage_purpose = self._stage_buffer_purpose
                     if len(self._outbuf) >= chunk_bytes:
                         chunk = bytes(self._outbuf[:chunk_bytes])
                         del self._outbuf[:chunk_bytes]
@@ -3426,6 +3523,7 @@ class OpenAIRealtimeProvider(AIProviderInterface):
                     await self.on_event(
                         {
                             "type": "AgentAudio", "_handoff_real_audio": handoff_real_audio,
+                            "stage_purpose": stage_purpose if handoff_real_audio else None,
                             "data": chunk,
                             "streaming_chunk": True,
                             "call_id": call_id,

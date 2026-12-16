@@ -1,4 +1,5 @@
 """Admin saves use runtime model/voice contracts without needing vendor keys."""
+import json
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -184,3 +185,58 @@ async def test_unsupported_role_cannot_upload_credentials(monkeypatch, kind, rol
     with pytest.raises(HTTPException) as exc:
         await config_api.upload_provider_api_key(key, {"api_key": "never-written"})
     assert exc.value.status_code == 400
+
+
+SUMMARY_CASES = json.loads((Path(__file__).resolve().parents[3] / "tests/fixtures/summary_providers.json").read_text())
+
+
+@pytest.mark.parametrize("case", SUMMARY_CASES, ids=lambda case: case["id"])
+@pytest.mark.asyncio
+async def test_saved_summary_catalog(case, tmp_path, monkeypatch):
+    base = tmp_path / "base.yaml"
+    local = tmp_path / "local.yaml"
+    initial = {"default_provider": "local", "providers": {"local": {}}}
+    if case["id"] == "disabled":
+        initial["providers"][case["name"]] = {"enabled": True, "type": "openai"}
+    base.write_text(yaml.safe_dump(initial))
+    monkeypatch.setattr(config_api.settings, "CONFIG_PATH", str(base))
+    monkeypatch.setattr(config_api.settings, "LOCAL_CONFIG_PATH", str(local))
+    monkeypatch.setattr(config_api.settings, "ENV_PATH", str(tmp_path / ".env"))
+    # Only replace the audited writer. Read the resulting YAML through the real overlay.
+    monkeypatch.setattr(config_api, "_write_local_config", local.write_text)
+    monkeypatch.delenv("SUMMARY_TEST_KEY", raising=False)
+    monkeypatch.setenv("BILLING_API_KEY", "wrong-instance")
+    if case["key"]:
+        monkeypatch.setenv("SUMMARY_TEST_KEY", "scoped-value")
+    if case["id"] == "deleted":
+        old = deepcopy(initial)
+        old["providers"][case["select"]] = case["config"]
+        config_api._save_merged_config(old)
+        assert case["select"] in config_api._read_merged_config_dict()["providers"]
+    desired = deepcopy(initial)
+    desired["providers"][case["name"]] = case["config"]
+    config_api._save_merged_config(desired)
+    assert config_api._read_merged_config_dict()["providers"][case["name"]] == desired["providers"][case["name"]]
+    catalog = await config_api.get_llm_provider_options()
+    assert "scoped-value" not in str(catalog) + local.read_text()
+    assert "wrong-instance" not in str(catalog) + local.read_text()
+    matches = [row for row in catalog["providers"] if row["key"] == case["select"]]
+    if case["admin"] == "absent":
+        assert matches == []
+    else:
+        option, = matches
+        assert option["readiness"] == case["admin"]
+        assert option["ready"] is (case["admin"] == "ready")
+
+
+@pytest.mark.parametrize("patch", [{"use_vertex_ai": True}, {"thinking_level": "medium"}])
+def test_gemini_4_invalid_modes_are_rejected_on_admin_save(monkeypatch, tmp_path, patch):
+    previous = {"default_provider": "google_live", "providers": {"google_live": {"llm_model": "gemini-3.8-live"}}}
+    monkeypatch.setattr(config_api.settings, "ENV_PATH", str(tmp_path / ".env"))
+    monkeypatch.setattr(config_api, "_read_merged_config_dict", lambda: deepcopy(previous))
+    desired = deepcopy(previous)
+    desired["providers"]["google_live"].update(llm_model="models/gemini-4-live", response_modalities="audio")
+    config_api._validate_ai_agent_config(yaml.safe_dump(desired))
+    desired["providers"]["google_live"].update(patch)
+    with pytest.raises(HTTPException, match="providers.google_live.settings"):
+        config_api._validate_ai_agent_config(yaml.safe_dump(desired))

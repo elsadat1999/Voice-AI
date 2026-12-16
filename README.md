@@ -6,7 +6,7 @@
   <img alt="AVA Core — AI Voice Agent for Asterisk" src="assets/banner_light_mode.png?v=9" width="100%">
 </picture>
 
-[![Version](https://img.shields.io/badge/version-7.7.7-blue.svg)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases)
+[![Version](https://img.shields.io/badge/version-8.0.2-blue.svg)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/releases)
 [![CI](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Discord](https://dcbadge.limes.pink/api/server/ysg8fphxUe?style=plastic)](https://discord.gg/ysg8fphxUe)
@@ -16,6 +16,10 @@
 AVA Core is an open-source AI voice agent for Asterisk and FreePBX. Build phone
 agents using realtime voice providers or modular speech-to-text, language-model,
 and text-to-speech pipelines, managed through a self-hosted Admin UI.
+
+AVA 8.0.2 adds optional Gemini 4 Live and improves OpenAI compatibility, speech filtering and repeat backups. From 8.0.0 or 8.0.1, follow the [patch upgrade steps](docs/MIGRATION.md#v800-to-v802). From 7.x, reach **v7.7.7** first and follow the [8.0 upgrade guide](docs/UPGRADE_8.md).
+Use the published `v8.0.2` tag only after its artifacts are available. See the
+[release notes](docs/releases/v8.0.2.md) and [validation matrix](docs/baselines/golden/v8.0.2-validation-matrix.md) for actual qualification and known limits.
 
 > **Managing multiple PBXs or customer installations?** [Explore AVA Operator](https://operator.agent6789.com/?utm_source=github&utm_medium=readme&utm_campaign=ava_operator_preview&utm_content=core_readme) — the commercial multi-installation management layer built around AVA Core, currently available as an early-access preview. AVA Core remains MIT-licensed, free, and fully functional on its own.
 
@@ -30,24 +34,26 @@ and text-to-speech pipelines, managed through a self-hosted Admin UI.
 ## Quick Start
 
 For a fresh installation, use a Linux x86_64 host with Docker Compose v2 and an
-Asterisk 18+ / FreePBX system with ARI enabled. Cloud configurations start with
+Asterisk 18+ / FreePBX system with ARI enabled. Web updates and rollback require
+Docker 23 or later. On older Docker, use the guarded host CLI only when
+`agent update-preflight` passes. Cloud configurations start with
 2 CPU cores and 4 GB RAM; local inference needs additional resources. Check
 [supported platforms](docs/SUPPORTED_PLATFORMS.md) and
 [transport compatibility](docs/Transport-Mode-Compatibility.md) first; some
 transports require newer Asterisk versions or additional modules.
 
 **Already running AVA?** Follow the
-[v7.7.7 upgrade guide](docs/INSTALLATION.md#upgrade-to-v777-existing-checkout)
-instead of cloning another installation. Planning for AVA 8.0? Update to 7.7.7 first, then run [Prepare for 8.0](docs/PREPARE_FOR_8.md).
+[v8.0.2 upgrade guide](docs/INSTALLATION.md#upgrade-to-v802-existing-checkout)
+instead of cloning another installation. Coming from 7.x? Update to 7.7.7 first, then run [Prepare for 8.0](docs/PREPARE_FOR_8.md).
 
 On the AVA host:
 
-Use the commands below once v7.7.7 appears in GitHub Releases. Until then, use
+Use the commands below once v8.0.2 appears in GitHub Releases. Until then, use
 the guide from the latest published release. v7.7.1 and earlier checkouts use
 the [older-checkout recovery](docs/CLI_TOOLS_GUIDE.md#standalone-compose-and-older-helpers).
 
 ```bash
-git clone --branch v7.7.7 https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk.git
+git clone --branch v8.0.2 https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk.git
 cd AVA-AI-Voice-Agent-for-Asterisk
 sudo ./preflight.sh --apply-fixes
 ./install.sh --ui
@@ -114,7 +120,7 @@ supported backends, limits and live-call priority.
 
 Model availability, tools, latency, and transport support vary by configuration.
 Use the [compatibility matrix](docs/Transport-Mode-Compatibility.md) and
-[release validation evidence](docs/baselines/golden/v7.7.7-validation-matrix.md)
+[release validation evidence](docs/baselines/golden/v8.0.2-validation-matrix.md)
 rather than assuming every provider/transport combination is qualified.
 
 AudioSocket and ExternalMedia RTP are configuration-dependent; Media WebSocket
@@ -128,7 +134,10 @@ is opt-in and has additional Asterisk requirements. See the
 
 ## Demo
 
-[![Watch the demo](https://img.youtube.com/vi/fDZ_yMNenJc/hqdefault.jpg)](https://youtu.be/fDZ_yMNenJc "Asterisk AI Voice Agent v6.1 Deep Dive")
+[![AVA 8.0 overview](https://img.youtube.com/vi/58RrhXvWLBo/hqdefault.jpg)](https://youtu.be/58RrhXvWLBo "AVA 8.0 Overview: Named Users, AVA Bot, Knowledge and Updates")
+
+[AVA 8.0 overview](https://youtu.be/58RrhXvWLBo) (7 min: Users & Roles, AVA Bot, Ask AVA, live transcript, Knowledge, Updates) ·
+[v6.1 deep dive](https://youtu.be/fDZ_yMNenJc)
 
 [Demo homepage](https://demo.agent6789.com) ·
 [Setup videos](https://www.youtube.com/@Jugaarooo)
@@ -140,8 +149,8 @@ Try the US demo lines and follow the current voice menu:
 
 HD voice requires a G.722-capable carrier/device path and the opt-in
 `wideband_pcm_16k` Audio Profile; other calls fall back to standard telephony
-audio. The video is a v6.1 walkthrough, not a description of every current UI
-screen or model.
+audio. The 8.0 overview is a quick tour of the release; the v6.1 deep dive
+predates the current UI and model list.
 
 <a id="-documentation"></a>
 <a id="-agent-cli-tools"></a>
@@ -150,6 +159,8 @@ screen or model.
 <a id="-project-architecture"></a>
 
 ## Documentation
+
+Upgrading an existing installation? Start with [the 8.0 upgrade guide](docs/UPGRADE_8.md), including the v7.7.7 starting release and historical recovery limits.
 
 | I want to… | Start here |
 | --- | --- |
@@ -168,6 +179,26 @@ The core services are `ai_engine` and `admin_ui`; `local_ai_server` and
 [Ask DeepWiki](https://deepwiki.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk)
 
 <a id="-whats-new"></a>
+
+### v8.0.2 highlights
+
+- Try Gemini 4 Live fast mode with a Google Developer API key. Saved providers keep their models.
+- New OpenAI wizard entries use GPT-Realtime-2.1 and GPT-6 Luna. Native summaries and CLI diagnosis use GPT-6 Luna.
+- Streamed speech and call history filter hidden model text. A retry gets its own playback queue.
+- The vault tolerates a device change when identity checks pass. Repeat backups can recognize verified remapped volumes. See the [recovery limits](docs/BACKUP_8.md).
+
+### v8.0.1 highlights
+
+- The host CLI recognizes the installer’s Asterisk group. Web update checks avoid a false 64 MiB reading on lxcfs.
+- Calls keep their own streaming audio state and tool configuration across follow-ups.
+- Admin uses PyJWT and locally bundled editor assets. Review the [release notes](docs/releases/v8.0.1.md) before rebuilding.
+
+### v8.0.0 highlights
+
+- Named administrators, explicit Agent text ownership and a refreshed operator interface.
+- Knowledge tools and optional AVA Bot, separately licensed under Elastic License 2.0 and never automatically enabled.
+- Supported upgrade from 7.7.7 with current preparation and forward-only data migration.
+- See [8.0.0 release notes](docs/releases/v8.0.0.md) for security disposition and honest smoke/live qualification limits.
 
 ### v7.7.7 highlights
 
@@ -235,7 +266,7 @@ context. All contributions still require appropriate testing and review.
 <td align="center"><a href="https://github.com/alceops"><img src="https://github.com/alceops.png" width="60" alt="alceops"><br><sub><b>Alce</b></sub></a><br>OpenAI Streaming Timeouts</td>
 <td align="center"><a href="https://github.com/Genmin"><img src="https://github.com/Genmin.png" width="60" alt="Genmin"><br><sub><b>Joey Roth</b></sub></a><br>OpenAI Tool-call Tests</td>
 <td align="center"><a href="https://github.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/commit/3053c616"><img src="https://img.shields.io/badge/contributor-Ivan%20Garcia-blue" alt="Ivan Garcia contributor badge"><br><sub><b>Ivan Garcia</b></sub></a><br>Azure STT/TTS, OpenAI GA Tools</td>
-<td align="center"><a href="https://github.com/pcbeingused333"><img src="https://github.com/pcbeingused333.png" width="60" alt="pcbeingused333"><br><sub><b>alexcastgonz</b></sub></a><br>Pipeline Tool Calls, Google/Ollama, CLI</td>
+<td align="center"><a href="https://github.com/pcbeingused33"><img src="https://github.com/pcbeingused33.png" width="60" alt="pcbeingused33"><br><sub><b>alexcastgonz</b></sub></a><br>Pipeline Tool Calls, Google/Ollama, CLI, Repeat Backups</td>
 <td align="center"><a href="https://github.com/lucamancusodev"><img src="https://github.com/lucamancusodev.png" width="60" alt="lucamancusodev"><br><sub><b>lucamancusodev</b></sub></a><br>Transfer Reports, Notification Requirements</td>
 </tr>
 <tr>
@@ -255,13 +286,15 @@ context. All contributions still require appropriate testing and review.
 <tr>
 <td align="center"><a href="https://github.com/comedianhhh"><img src="https://github.com/comedianhhh.png" width="60" alt="comedianhhh"><br><sub><b>comedianhhh</b></sub></a><br>SenseVoice STT</td>
 <td align="center"><a href="https://github.com/LauraGPT"><img src="https://github.com/LauraGPT.png" width="60" alt="LauraGPT"><br><sub><b>LauraGPT</b></sub></a><br>SenseVoice Proposal</td>
-<td align="center"><a href="https://github.com/olliemaller"><img src="https://github.com/olliemaller.png" width="60" alt="olliemaller"><br><sub><b>olliemaller</b></sub></a><br>Local AI Audio Filtering and Kokoro GPU</td>
+<td align="center"><a href="https://github.com/olliemaller"><img src="https://github.com/olliemaller.png" width="60" alt="olliemaller"><br><sub><b>olliemaller</b></sub></a><br>Local AI Audio, Kokoro GPU, Vault and Speech Filtering</td>
 <td align="center"><a href="https://github.com/Max-SVC"><img src="https://github.com/Max-SVC.png" width="60" alt="Max-SVC"><br><sub><b>Max-SVC</b></sub></a><br>Completion Destinations Proposal</td>
 <td align="center"><a href="https://github.com/mgmarino54-afk"><img src="https://github.com/mgmarino54-afk.png" width="60" alt="mgmarino54-afk"><br><sub><b>mgmarino54-afk</b></sub></a><br>Semantic VAD Proposal</td>
 </tr>
 <tr>
 <td align="center"><a href="https://github.com/stickytick"><img src="https://github.com/stickytick.png" width="60" alt="stickytick"><br><sub><b>stickytick</b></sub></a><br>Google Live MCP Schema Report</td>
 <td align="center"><a href="https://github.com/abhisheksharma001"><img src="https://github.com/abhisheksharma001.png" width="60" alt="abhisheksharma001"><br><sub><b>Abhishek Sharma</b></sub></a><br>Transcript Search, Setup Transport, .env Quoting</td>
+<td align="center"><a href="https://github.com/Anandb71"><img src="https://github.com/Anandb71.png" width="60" alt="Anandb71"><br><sub><b>Anand Biju</b></sub></a><br>OpenAI Webhook Summaries</td>
+<td align="center"><a href="https://github.com/phloya"><img src="https://github.com/phloya.png" width="60" alt="phloya"><br><sub><b>phloya</b></sub></a><br>Gemini 4 Live Report</td>
 </tr>
 </table>
 
@@ -300,6 +333,6 @@ maintenance, and release infrastructure.
 
 <a id="-license"></a>
 
-## License
+## Licensing
 
-AVA Core is MIT-licensed. See [LICENSE](LICENSE).
+AVA Core and its telephony features use the [MIT License](LICENSE). AVA Bot is one separate, optional service under the [Elastic License 2.0](ava_bot/LICENSE), including its chat channels and agent lane (`ava_bot/harness/`). Enabling AVA Bot runs this non-MIT component; the agent lane requires its own installation intent and enablement. Administrators can run MIT Core and telephony independently. Upgrades never install an absent optional service.

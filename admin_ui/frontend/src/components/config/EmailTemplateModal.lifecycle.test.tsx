@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { TextArea } from '@/components/ui';
 import '@testing-library/jest-dom/vitest';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -7,10 +8,10 @@ import { toast } from 'sonner';
 import { EmailTemplateModal } from './EmailTemplateModal';
 
 vi.mock('axios');
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+vi.mock('sonner', () => ({ toast: { custom: vi.fn(), success: vi.fn(), error: vi.fn() } }));
 vi.mock('@monaco-editor/react', () => ({
     default: ({ value, onChange, options }: { value: string; onChange: (value: string) => void; options: { readOnly: boolean } }) => (
-        <textarea aria-label="Template source" value={value} readOnly={options.readOnly} onChange={event => onChange(event.target.value)} />
+        <TextArea aria-label="Template source" value={value} readOnly={options.readOnly} onChange={event => onChange(event.target.value)} />
     ),
 }));
 type Reply = { data: unknown };
@@ -32,6 +33,18 @@ beforeEach(() => { vi.resetAllMocks(); });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
 describe('Email template opening and preview ownership', () => {
+    it('inserts a variable at the plain editor selection while Monaco is loading', async () => {
+        const input = props();
+        render(<EmailTemplateModal {...input} variableNames={['name']} />);
+        const source = screen.getByLabelText('Template source') as HTMLTextAreaElement;
+        source.setSelectionRange(3, input.currentTemplate.length - 4);
+        fireEvent.click(screen.getByRole('button', { name: 'name' }));
+        expect(source).toHaveValue('<p>{{ name }}</p>');
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+        await flush();
+        expect(input.onSave).toHaveBeenCalledWith('<p>{{ name }}</p>');
+    });
+
     it('ignores a late preview after close/reopen, including the same tool', async () => {
         const pending = deferred<Reply>();
         vi.mocked(axios.post).mockReturnValue(pending.promise);

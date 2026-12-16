@@ -2,6 +2,36 @@
 
 CI is the hard gate for code quality (unit tests + lint/compile checks). Real-call “golden baselines” are the hard gate for **behavior**.
 
+## Rehearse before preparing a tag
+
+In a clean, trusted checkout with local release tags, Python 3.11 and GitHub CLI
+read access, run the following example with the proposed and previous versions.
+Keep the output private and outside the checkout.
+
+~~~sh
+python3 -m scripts.maintainer_report release --target 8.0.2 --previous 8.0.1
+~~~
+
+The report links squash PRs, lists exact push attempts and job outcomes, runs
+the existing documentation checks, and previews version edits without writing
+them. Treat a missing scan, inaccessible alert inventory, skipped job or absent
+runtime record as an evidence gap. The documentation checks examine the current
+checkout. A pass for a previous version cannot qualify the proposed version.
+The report always holds for human review. A successful command indicates
+collection completed and may include blockers.
+
+Read the proposed notes against merged changes, check attribution and preserve
+independent version, migration and source-floor tests. Verify public ancestry,
+the tested tree, reviewed head and exact-candidate matrix before deciding on
+publication. Use the [maintainer workflow](contributing/PULL_REQUEST_WORKFLOW.md#local-maintainer-reports)
+to record security decisions. Repeat the checks below on the final revision.
+
+## Contributor credit before tagging
+
+- Compare the previous tag with the release commit. Check PR authors, co-authors, linked reports and original PRs integrated through another branch. Include code, tests, documentation and reported findings. Verify GitHub identities against the original submissions.
+- For each contributor, check the **README Contributors badge** and the matching **CONTRIBUTORS.md** row. Add missing badges and update existing rows with the work and original PR or issue links. Use a commit link for an unverified profile. Preserve prior credits and co-author trailers.
+- Thank contributors in the changelog and release notes. Check the public release text against this list. Run `python -m pytest tests/test_readme_documentation.py tests/test_release_documentation.py` and verify the rendered links on the exact main commit before tagging.
+
 ## CI Gate (Must Pass)
 
 Select and record an exact release candidate on the reviewed release branch. Verify that commit's
@@ -16,6 +46,16 @@ checks and tag it only after the applicable release gates pass.
   revision (or be repeated after any call-path change)
 
 ## Manual Golden Baselines (Must Pass Before Tagging)
+
+### v8.0.0 release gates
+
+Use the [8.0.0 matrix](baselines/golden/v8.0.0-validation-matrix.md) and
+[release security disposition](releases/v8.0.0.md#security-disposition).
+The matrix records the actual December results and their revisions. Preserve
+the distinction between originated **SMOKE** calls without caller speech,
+live qualification and **NOT RUN** cases. Keep file backups distinct from VM
+snapshots and a restore dry run distinct from a completed restore. Recheck
+all dependency dispositions for the next release.
 
 ### v7.7.7 release gates
 
@@ -303,13 +343,14 @@ remains visible in the validation matrix rather than being rewritten as a pass.
 
 - Update `CHANGELOG.md`
 - Ensure `docs/baselines/golden/` matches current known-good behavior
-- Update `docs/SUPPORTED_PLATFORMS.md` if new Tier-2 platforms were verified
+- Update `docs/SUPPORTED_PLATFORMS.md` with newly verified host and PBX combinations, including the revision and any untested paths
 
 ## Documentation Checklist (current release)
 
 - [ ] `python3 scripts/check_release_docs.py` passes on the frozen release head
 - [ ] In the release commit that finalizes `CHANGELOG.md` and empties `[Unreleased]`, replace the recovery help's verified-tag placeholder with the exact release being cut. Run the release-doc checker before tagging; after publication, verify that tag's raw recovery-script URL serves those corrected bytes.
 - [ ] `docs/INSTALLATION.md` contains the target release, exact pinned recovery commands, Compose preflight, and partial-deployment recovery path
+- [ ] After publishing the corrected 8.0 release or RC tag, state that exact tag in the [ownership recovery section](UPGRADE_8.md#update-file-ownership) and the Updates ownership notice and copy template. Verify `https://raw.githubusercontent.com/hkjarral/AVA-AI-Voice-Agent-for-Asterisk/<TAG>/scripts/update-recover.sh` serves the corrected script from that tag before recommending it.
 - [ ] `docs/MIGRATION.md` marks the target release as shipped and describes its operator-visible migration/compatibility boundaries
 - [ ] `SECURITY.md` lists the two most recent minor release trains as supported
 - [ ] `docs/ROADMAP.md` and `docs/contributing/README.md` identify the target as latest stable

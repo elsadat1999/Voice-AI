@@ -1,7 +1,13 @@
 # Documentation Index
 
+For the current patch, see the [8.0.2 release notes](releases/v8.0.2.md), [validation matrix](baselines/golden/v8.0.2-validation-matrix.md) and [upgrade guide](UPGRADE_8.md). Commands require the published tag and artifacts.
+
 ## User Documentation
 
+- **[Upgrade to 8.0](UPGRADE_8.md)** — Existing installations, local edits and recovery limits
+- **[8.0 upgrades with an AI assistant](UPGRADE_8_FOR_AI_ASSISTANTS.md)** — Plan JSON and safe operating procedure
+
+- **[v7.7.5 Migration](MIGRATION.md#v774-to-v775)** - Credential/API compatibility, Call History recovery, provider changes and inbound routing
 - **[v7.7.7 Migration](MIGRATION.md#v776-to-v777)** - Last 7.x release: first-hop and Prepare for 8.0 fixes, the Deepgram Think model default, then the 7.7.6 preparation, update prerequisites, API compatibility and call changes
 - **[First Successful Call](FIRST_CALL.md)** - Wizard, PBX routing and operator confirmation
 - **[A2A Agent Tool](A2A-Agent-Tool.md)** - Optional per-Agent delegation and credential handling
@@ -17,7 +23,7 @@
 - **[ARI Discovery](ARI-Endpoint-Discovery.md)** - Review/stage transfer destinations without changing calls
 
 - **[Quick Start Guide](../README.md#quick-start)** - Prerequisites and the primary setup path
-- **[Installation and Upgrade Guide](INSTALLATION.md)** - Fresh setup, v7.7.7 upgrade steps, and older-installation updater recovery
+- **[Installation and Upgrade Guide](INSTALLATION.md)** - Fresh setup, v8.0.2 upgrade steps, the required v7.7.7 first hop, and older-installation updater recovery
 - **[Admin UI Guide](ADMIN_UI_GUIDE.md)** - Web interface for configuration and monitoring
 - **[FreePBX Integration Guide](FreePBX-Integration-Guide.md)** - Dialplan and queue configuration
 - **[Outbound Calling (Alpha)](OUTBOUND_CALLING.md)** - Scheduled outbound campaigns, voicemail drop, consent gate
@@ -65,6 +71,7 @@
 - **[OpenAI Realtime API Setup](Provider-OpenAI-Setup.md)** - OpenAI GA `gpt-realtime` full-agent integration
 - **[ElevenLabs Agent Setup](Provider-ElevenLabs-Setup.md)** - ElevenLabs Conversational AI with premium voices
 - **[xAI Grok Voice Agent Setup](Provider-Grok-Setup.md)** - Grok realtime full-agent provider (μ-law @ 8 kHz, server VAD, tools, and long-session guidance)
+- **[Gnani Evon setup](Provider-Gnani-Evon-Setup.md)** - Modular chat and tool calls with the existing OpenAI-compatible adapter
 - **[Telnyx AI Inference Setup](Provider-Telnyx-Setup.md)** - OpenAI-compatible LLM via Telnyx
 - **[Azure Speech Service Setup](Provider-Azure-Setup.md)** - Azure STT & TTS pipeline adapters
 - **[MiniMax LLM Setup](Provider-MiniMax-Setup.md)** - MiniMax M3 LLM via OpenAI-compatible API
@@ -83,7 +90,7 @@
 - **[Production Deployment](PRODUCTION_DEPLOYMENT.md)** - Security, networking, and best practices
 - **[Monitoring Guide](MONITORING_GUIDE.md)** - Observability and BYO Prometheus
 - **[Environment Variables](ENVIRONMENT_VARIABLES.md)** - `.env` reference (secrets + wiring)
-- **[Supported Platforms](SUPPORTED_PLATFORMS.md)** - Tiered OS support matrix
+- **[Supported Platforms](SUPPORTED_PLATFORMS.md)** - Host validation targets and legacy compatibility
 - **[CLI Tools Reference](CLI_TOOLS_GUIDE.md)** - Agent command-line utilities
 
 ## Developer Documentation

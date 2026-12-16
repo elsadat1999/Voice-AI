@@ -4,6 +4,7 @@ import sys
 import types
 from importlib import util
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -63,6 +64,11 @@ def _fake_async_client_for(response):
     return FakeAsyncClient
 
 
+@pytest.fixture(autouse=True)
+def _private_admin_evidence(tmp_path, monkeypatch):
+    monkeypatch.setenv("AAVA_ADMIN_STATE_DIR", str(tmp_path))
+
+
 def _install_wizard_import_stubs(monkeypatch):
     """Install minimal import stubs needed to load wizard.py in isolation."""
     settings = types.ModuleType("settings")
@@ -82,8 +88,14 @@ def _install_wizard_import_stubs(monkeypatch):
         google_live_validation,
     )
 
+    checklist = types.ModuleType("services.checklist")
+    checklist.note_verification = AsyncMock()
+    monkeypatch.setitem(sys.modules, "services.checklist", checklist)
+
     fs = types.ModuleType("services.fs")
-    fs.upsert_env_vars = lambda *args, **kwargs: None
+    env_writes = types.ModuleType("services.env_writes")
+    env_writes.upsert_env_vars = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, "services.env_writes", env_writes)
     fs.atomic_write_text = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "services.fs", fs)
 
@@ -256,6 +268,13 @@ def test_google_live_model_extraction_strips_models_prefix():
     assert select_google_live_model(live_models) == "gemini-3.1-flash-live-preview"
 
 
+def test_google_live_discovery_recognizes_4_without_changing_existing_preferences():
+    assert select_google_live_model(["unknown", "gemini-4-live"]) == "gemini-4-live"
+    assert select_google_live_model(["gemini-4-live", "gemini-3.8-live"]) == "gemini-3.8-live"
+    legacy = "gemini-live-2.5-flash-native-audio"
+    assert select_google_live_model(["gemini-4-live", legacy]) == legacy
+
+
 def test_google_live_validation_selects_3_8_when_it_is_the_only_live_model():
     result = build_google_key_validation_result([
         {"name": "models/gemini-3.8-live", "supportedGenerationMethods": ["bidiGenerateContent"]}
@@ -284,6 +303,9 @@ async def test_google_validate_key_route_accepts_200_without_live_models(monkeyp
         wizard.ApiKeyValidation(provider="google", api_key="AIza-test-key")
     )
 
+    sys.modules["services.checklist"].note_verification.assert_awaited_once_with(
+        "google", "AIza-test-key", True
+    )
     assert result["valid"] is True
     assert result["selected_model"] == GOOGLE_LIVE_DEFAULT_MODEL
     assert result["available_models"] == []
@@ -301,6 +323,9 @@ async def test_google_validate_key_route_treats_429_as_advisory(monkeypatch):
         wizard.ApiKeyValidation(provider="google", api_key="AIza-test-key")
     )
 
+    sys.modules["services.checklist"].note_verification.assert_awaited_once_with(
+        "google", "AIza-test-key", None
+    )
     assert result["valid"] is True
     assert result["selected_model"] == GOOGLE_LIVE_DEFAULT_MODEL
     assert result["available_models"] == []
@@ -322,6 +347,9 @@ async def test_google_validate_key_route_rejects_401_invalid_key(monkeypatch):
         wizard.ApiKeyValidation(provider="google", api_key="AIza-test-key")
     )
 
+    sys.modules["services.checklist"].note_verification.assert_awaited_once_with(
+        "google", "AIza-test-key", False
+    )
     assert result["valid"] is False
     assert result["error"] == "Invalid API key"
     assert "selected_model" not in result
@@ -342,5 +370,8 @@ async def test_google_validate_key_route_separates_403_access_denied(monkeypatch
         wizard.ApiKeyValidation(provider="google", api_key="AIza-test-key")
     )
 
+    sys.modules["services.checklist"].note_verification.assert_awaited_once_with(
+        "google", "AIza-test-key", False
+    )
     assert result["valid"] is False
     assert result["error"] == "API key not authorized for this project"

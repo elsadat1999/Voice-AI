@@ -11,6 +11,7 @@ MVP scope:
 """
 
 import audioop
+import asyncio
 import csv
 import io
 import json
@@ -21,7 +22,7 @@ import sys
 import uuid
 import wave
 import zipfile
-from datetime import date, datetime, time as datetime_time, timezone
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -76,6 +77,35 @@ def _get_outbound_store():
     except ImportError as e:
         logger.error("Failed to import outbound_store module: %s", e)
         raise HTTPException(status_code=500, detail="Outbound dialer module not available")
+
+
+_store_lookup: Optional["asyncio.Future[Any]"] = None
+
+
+def _settle_store_lookup(lookup: "asyncio.Future[Any]") -> None:
+    global _store_lookup
+    if _store_lookup is lookup:
+        _store_lookup = None
+    if not lookup.cancelled():
+        lookup.exception()  # every waiter may have left; mark it retrieved
+
+
+async def _get_outbound_store_async():
+    # A cached schema retry can wait on another SQLite writer. Keep that work
+    # off the Admin request loop while preserving the synchronous import seam.
+    # Concurrent requests share one in-flight lookup, so a blocked retry holds
+    # one default-executor worker instead of one per request.
+    global _store_lookup
+    lookup = _store_lookup
+    if lookup is None or lookup.get_loop() is not asyncio.get_running_loop():
+        lookup = asyncio.ensure_future(asyncio.to_thread(_get_outbound_store))
+        _store_lookup = lookup
+        lookup.add_done_callback(_settle_store_lookup)
+    # A cancelled request leaves the shared lookup running for the others.
+    store = await asyncio.shield(lookup)
+    if getattr(store, "_configured_enabled", False) is True and not getattr(store, "_initialized", False):
+        raise HTTPException(status_code=503, detail="Outbound campaign storage is not ready; retry shortly")
+    return store
 
 
 def _media_dir() -> str:
@@ -660,13 +690,13 @@ def _campaign_view(row):
 
 @router.get("/campaigns")
 async def list_campaigns(include_archived: bool = Query(False)):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     return [_campaign_view(row) for row in await store.list_campaigns(include_archived=bool(include_archived))]
 
 
 @router.post("/campaigns")
 async def create_campaign(req: CampaignCreateRequest):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     payload = req.model_dump()
     if any(has_markers(payload.get(field)) for field in _CAMPAIGN_MEDIA):
         raise HTTPException(400, "Enter a complete media URI for a new campaign.")
@@ -684,7 +714,7 @@ async def create_campaign(req: CampaignCreateRequest):
 
 @router.get("/campaigns/{campaign_id}")
 async def get_campaign(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         return _campaign_view(await store.get_campaign(campaign_id))
     except KeyError:
@@ -693,7 +723,7 @@ async def get_campaign(campaign_id: str):
 
 @router.patch("/campaigns/{campaign_id}")
 async def update_campaign(campaign_id: str, body: Dict[str, Any]):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         retained = {field: body[field] for field in _CAMPAIGN_MEDIA if has_markers(body.get(field))}
         if not retained:
@@ -716,7 +746,7 @@ async def update_campaign(campaign_id: str, body: Dict[str, Any]):
 
 @router.post("/campaigns/{campaign_id}/clone")
 async def clone_campaign(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         return _campaign_view(await store.clone_campaign(campaign_id))
     except KeyError:
@@ -724,7 +754,7 @@ async def clone_campaign(campaign_id: str):
 
 @router.post("/campaigns/{campaign_id}/archive")
 async def archive_campaign(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         campaign = await store.get_campaign(campaign_id)
         if str(campaign.get("status") or "").strip().lower() == "running":
@@ -738,7 +768,7 @@ async def archive_campaign(campaign_id: str):
 
 @router.delete("/campaigns/{campaign_id}")
 async def delete_campaign(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         await store.delete_campaign(campaign_id)
         return {"ok": True}
@@ -750,7 +780,7 @@ async def delete_campaign(campaign_id: str):
 
 @router.post("/campaigns/{campaign_id}/status")
 async def set_campaign_status(campaign_id: str, req: CampaignStatusRequest):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         # Guardrails: require enabled recordings before running.
         if req.status.strip().lower() == "running":
@@ -789,8 +819,148 @@ async def set_campaign_status(campaign_id: str, req: CampaignStatusRequest):
 
 @router.get("/campaigns/{campaign_id}/stats")
 async def campaign_stats(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     return await store.campaign_stats(campaign_id)
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+# Call scheduling taxonomy (B7 contract): real lead states and outcome strings
+# written by the engine and OutboundStore.
+_REACHED_OUTCOMES = ("answered_human", "transferred", "no_input_timeout", "consent_denied", "consent_timeout")
+_VOICEMAIL_OUTCOMES = ("voicemail_dropped", "machine_detected")
+_UNREACHABLE_OUTCOMES = ("no_answer", "busy", "congestion", "chanunavail")
+_FAILED_OUTCOMES = ("error", *_UNREACHABLE_OUTCOMES, "canceled")
+_CONSENT_OUTCOMES = ("consent_denied", "consent_timeout")
+_IN_CALL_STATES = ("dialing", "amd_pending", "in_progress")
+
+
+def _lead_partition(groups: List[Tuple[str, Optional[str], int]]) -> Dict[str, Any]:
+    """Partition (state, last_outcome, count) groups; mirrors LEAD_ATTENTION_SQL."""
+    totals = {"leads_total": 0, "pending": 0, "leased": 0, "in_call": 0, "done": 0, "attention": 0}
+    by_category = {"unreachable": 0, "dial_error": 0, "consent_declined": 0}
+    for state, outcome, count in groups:
+        totals["leads_total"] += count
+        if state == "failed":
+            by_category["unreachable" if outcome in _UNREACHABLE_OUTCOMES else "dial_error"] += count
+        elif state == "canceled" and outcome in _CONSENT_OUTCOMES:
+            by_category["consent_declined"] += count
+        elif state in ("completed", "canceled"):
+            totals["done"] += count
+        elif state in _IN_CALL_STATES:
+            totals["in_call"] += count
+        elif state in ("pending", "leased"):
+            totals[state] += count
+    totals["attention"] = sum(by_category.values())
+    return {"totals": totals, "by_category": by_category}
+
+
+def _today_counts(outcomes: Dict[str, int]) -> Dict[str, int]:
+    return {
+        "dialed": sum(outcomes.values()),
+        "reached": sum(outcomes.get(key, 0) for key in _REACHED_OUTCOMES),
+        "voicemail": sum(outcomes.get(key, 0) for key in _VOICEMAIL_OUTCOMES),
+        "failed": sum(outcomes.get(key, 0) for key in _FAILED_OUTCOMES),
+    }
+
+
+def _campaign_day_utc(campaign: Dict[str, Any], now: datetime) -> Tuple[str, str, str]:
+    """(campaign id, start, end) of the campaign-timezone calendar day containing now."""
+    try:
+        tz = ZoneInfo(str(campaign.get("timezone") or "UTC").strip() or "UTC")
+    except Exception:
+        tz = timezone.utc
+    day = now.astimezone(tz).date()
+    start = datetime.combine(day, datetime_time(0), tz).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), datetime_time(0), tz).astimezone(timezone.utc)
+    return str(campaign["id"]), start.isoformat(), end.isoformat()
+
+
+def _earliest(values: List[Optional[str]]) -> Optional[str]:
+    present = [value for value in values if value]
+    return min(present, key=datetime.fromisoformat) if present else None
+
+
+@router.get("/summary")
+async def outbound_summary():
+    """Global Call scheduling figures over campaigns currently dialing (running)."""
+    from src.core.outbound_schedule import campaign_window_state
+
+    store = await _get_outbound_store_async()
+    now = _utcnow()
+    running = await store.list_running_campaigns()
+    counts = await store.scheduling_counts(
+        [_campaign_day_utc(row, now) for row in running],
+        since_utc=(now - timedelta(minutes=60)).isoformat(),
+    )
+    windows = [campaign_window_state(row, now) for row in running]
+    partition = _lead_partition(counts["lead_groups"])
+    return {
+        "generated_at": now.isoformat(),
+        "campaigns_active": len(running),
+        **partition["totals"],
+        "attention_by_category": partition["by_category"],
+        "today": _today_counts(counts["today_outcomes"]),
+        "pace_per_hour": float(counts["recent_attempts"]),
+        "next_window_starts_at": (
+            None if any(item["in_window"] for item in windows)
+            else _earliest([item["next_start_utc"] for item in windows])
+        ),
+    }
+
+
+@router.get("/campaigns/{campaign_id}/summary")
+async def campaign_summary(campaign_id: str):
+    """Today, pace, totals and attention for one campaign on the Call scheduling page."""
+    from src.core.outbound_schedule import campaign_window_state
+
+    store = await _get_outbound_store_async()
+    try:
+        campaign = await store.get_campaign(campaign_id)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    now = _utcnow()
+    counts = await store.scheduling_counts(
+        [_campaign_day_utc(campaign, now)],
+        since_utc=(now - timedelta(minutes=60)).isoformat(),
+    )
+    partition = _lead_partition(counts["lead_groups"])
+    window = campaign_window_state(campaign, now)
+    status = str(campaign.get("status") or "").strip().lower()
+
+    next_dial_at = None
+    if status == "running" and window["in_window"] and partition["totals"]["pending"] > 0:
+        next_dial = now
+        last = counts["last_started_at_utc"]
+        if last:
+            try:
+                last_dt = datetime.fromisoformat(str(last).replace("Z", "+00:00"))
+                if last_dt.tzinfo is None:
+                    last_dt = last_dt.replace(tzinfo=timezone.utc)
+                interval = int(campaign.get("min_interval_seconds_between_calls") or 0)
+                next_dial = max(now, last_dt + timedelta(seconds=interval))
+            except (TypeError, ValueError):
+                pass
+        next_dial_at = next_dial.astimezone(timezone.utc).isoformat()
+
+    return {
+        "generated_at": now.isoformat(),
+        "timezone": str(campaign.get("timezone") or "UTC").strip() or "UTC",
+        "status": status,
+        "today": _today_counts(counts["today_outcomes"]),
+        "pace": {
+            "per_hour": float(counts["recent_attempts"]),
+            "window": window["window"],
+            "in_window_now": window["in_window"],
+            "remaining_window_minutes": window["remaining_minutes"],
+            "next_window_starts_at": window["next_start_utc"],
+            "next_dial_at": next_dial_at,
+        },
+        "totals": partition["totals"],
+        "attention": {"total": partition["totals"]["attention"], "by_category": partition["by_category"]},
+    }
 
 
 @router.post("/campaigns/{campaign_id}/leads/import", response_model=LeadImportResponse)
@@ -800,7 +970,7 @@ async def import_leads(
     skip_existing: bool = Query(True),
     max_error_rows: int = Query(20, ge=1, le=200),
 ):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         max_bytes = _lead_import_max_bytes()
         data = await file.read(max_bytes + 1)
@@ -864,7 +1034,7 @@ async def add_manual_lead(campaign_id: str, req: ManualLeadCreateRequest):
         }
     )
 
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         known_agents, known_contexts = _load_known_agent_selectors()
         result = await store.import_leads_csv(
@@ -887,20 +1057,25 @@ async def list_leads(
     campaign_id: str,
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
-    state: Optional[str] = Query(None),
+    state: Optional[List[str]] = Query(None),
     q: Optional[str] = Query(None),
+    last_outcome: Optional[List[str]] = Query(None),
+    attention: bool = Query(False),
 ):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     from src.core.credential_fields import mask_business_data
 
-    result = await store.list_leads(campaign_id, page=page, page_size=page_size, state=state, q=q)
+    result = await store.list_leads(
+        campaign_id, page=page, page_size=page_size, state=state, q=q,
+        last_outcome=last_outcome, attention=attention
+    )
     return {**result, "leads": [{**lead, "custom_vars": mask_business_data(lead["custom_vars"])}
                                 if "custom_vars" in lead else lead for lead in result["leads"]]}
 
 
 @router.post("/leads/{lead_id}/cancel")
 async def cancel_lead(lead_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     ok = await store.cancel_lead(lead_id)
     if not ok:
         raise HTTPException(status_code=400, detail="Lead cannot be canceled in its current state")
@@ -908,7 +1083,7 @@ async def cancel_lead(lead_id: str):
 
 @router.post("/leads/{lead_id}/ignore")
 async def ignore_lead(lead_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     ok = await store.ignore_lead(lead_id)
     if not ok:
         raise HTTPException(status_code=400, detail="Lead cannot be ignored in its current state")
@@ -916,7 +1091,7 @@ async def ignore_lead(lead_id: str):
 
 @router.post("/leads/{lead_id}/recycle")
 async def recycle_lead(lead_id: str, req: LeadRecycleRequest):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     ok = await store.recycle_lead(lead_id, mode=req.mode)
     if not ok:
         raise HTTPException(status_code=400, detail="Lead cannot be recycled in its current state")
@@ -924,7 +1099,7 @@ async def recycle_lead(lead_id: str, req: LeadRecycleRequest):
 
 @router.delete("/leads/{lead_id}")
 async def delete_lead(lead_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         await store.delete_lead(lead_id)
         return {"ok": True}
@@ -940,13 +1115,13 @@ async def list_attempts(
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=200),
 ):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     return await store.list_attempts(campaign_id, page=page, page_size=page_size)
 
 
 @router.post("/campaigns/{campaign_id}/voicemail/upload")
 async def upload_voicemail_media(campaign_id: str, file: UploadFile = File(...)):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     filename = (file.filename or "").strip() or "voicemail.ulaw"
     ext = os.path.splitext(filename)[1].lower().strip()
     if ext not in (".ulaw", ".wav"):
@@ -1011,7 +1186,7 @@ async def upload_voicemail_media(campaign_id: str, file: UploadFile = File(...))
 
 @router.post("/campaigns/{campaign_id}/consent/upload")
 async def upload_consent_media(campaign_id: str, file: UploadFile = File(...)):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     filename = (file.filename or "").strip() or "consent.ulaw"
     ext = os.path.splitext(filename)[1].lower().strip()
     if ext not in (".ulaw", ".wav"):
@@ -1071,7 +1246,7 @@ async def upload_consent_media(campaign_id: str, file: UploadFile = File(...)):
 
 @router.get("/campaigns/{campaign_id}/voicemail/preview.wav")
 async def preview_voicemail_wav(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         campaign = await store.get_campaign(campaign_id)
     except KeyError:
@@ -1086,7 +1261,7 @@ async def preview_voicemail_wav(campaign_id: str):
 
 @router.get("/campaigns/{campaign_id}/consent/preview.wav")
 async def preview_consent_wav(campaign_id: str):
-    store = _get_outbound_store()
+    store = await _get_outbound_store_async()
     try:
         campaign = await store.get_campaign(campaign_id)
     except KeyError:

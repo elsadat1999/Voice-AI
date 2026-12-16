@@ -16,6 +16,9 @@ import (
 
 func TestPrepare8NormalCommandUsesCanonicalReport(t *testing.T) {
 	root, _, _ := initRecoveryUpdateRepo(t)
+	if err := os.MkdirAll(filepath.Join(root, "data"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	command, _, err := rootCmd.Find([]string{"prepare-8"})
 	if err != nil || command == rootCmd {
 		t.Fatal("prepare-8 command is missing")
@@ -36,11 +39,47 @@ func TestPrepare8NormalCommandUsesCanonicalReport(t *testing.T) {
 	if json.Unmarshal(output.Bytes(), &report) != nil || report["schema_version"] != float64(2) || report["can_upgrade"] != false {
 		t.Fatalf("invalid canonical report: %s", output)
 	}
-	if _, err := os.Stat(filepath.Join(root, "data", "upgrade-prep")); !os.IsNotExist(err) {
-		t.Fatal("report command must not create preparation state")
+	if info, err := os.Stat(filepath.Join(root, "data", "upgrade-prep")); err != nil || !info.IsDir() {
+		t.Fatal("report command must initialize the receipt directory")
 	}
 	if len(report) != 9 {
 		t.Fatalf("public report keys changed: %v", report)
+	}
+}
+
+func TestPrepare8IncludedAccountNoticeHumanAndJSONParity(t *testing.T) {
+	initRecoveryUpdateRepo(t)
+	command, _, err := rootCmd.Find([]string{"prepare-8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := preparationCommand
+	preparationCommand = func(options preparationOptions) (json.RawMessage, error) {
+		return json.RawMessage(`{"items":[{"id":"target","state":"pass","reason":"target_readiness_available","actions":["account_migration_included"]}],"backup":{"state":"verified"},"can_record":true}`), nil
+	}
+	output := &bytes.Buffer{}
+	command.SetOut(output)
+	t.Cleanup(func() {
+		preparationCommand = old
+		command.SetOut(nil)
+		_ = command.Flags().Set("ref", "v8.0.0")
+		_ = command.Flags().Set("json", "false")
+	})
+	_ = command.Flags().Set("ref", "main")
+	_ = command.Flags().Set("json", "true")
+	if err := command.RunE(command, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), `"account_migration_included"`) {
+		t.Fatalf("missing canonical action: %s", output)
+	}
+	output.Reset()
+	_ = command.Flags().Set("json", "false")
+	if err := command.RunE(command, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "After the upgrade, sign in with your existing recovery admin account") || !strings.Contains(output.String(), "No account changes are needed before the upgrade.") {
+		t.Fatalf("missing account transition notice: %s", output)
 	}
 }
 
@@ -104,7 +143,7 @@ func TestPreparationDeadlineOwnsBlockedChild(t *testing.T) {
 
 func TestPreparationAdapterDoesNotExposeEnvironmentValues(t *testing.T) {
 	t.Setenv("PRIVATE_TEST_KEY", "do-not-project-secret")
-	output, err := preparationAdapter([]byte(`{"kind":"process_presence","names":["PRIVATE_TEST_KEY"]}`))
+	output, err := preparationAdapter([]byte(`{"kind":"process_presence","names":["PRIVATE_TEST_KEY"],"environment":{"PRIVATE_TEST_KEY":"engine-only-secret"}}`))
 	raw, _ := json.Marshal(output)
 	if err != nil || strings.Contains(string(raw), "do-not-project-secret") || !strings.Contains(string(raw), "nonempty") {
 		t.Fatalf("unsafe presence projection: %s %v", raw, err)
@@ -219,8 +258,14 @@ func TestMajorCallSafetyCannotBeOverridden(t *testing.T) {
 	}
 	oldTarget := preparationTarget
 	t.Cleanup(func() { preparationTarget = oldTarget })
-	preparationTarget = func(string, string) (int, error) { return 8, nil }
-	if _, err := prepareMajorUpdate(t.TempDir(), "main", strings.Repeat("a", 40)); err == nil || !strings.Contains(err.Error(), "override") {
+	root, source, _ := initRecoveryUpdateRepo(t)
+	preparationTarget = func(_ string, commit string) (int, error) {
+		if commit == source {
+			return 7, nil
+		}
+		return 8, nil
+	}
+	if _, err := prepareMajorUpdate(root, "main", strings.Repeat("a", 40)); err == nil || !strings.Contains(err.Error(), "override") {
 		t.Fatalf("major admission must reject forced calls: %v", err)
 	}
 }
@@ -351,5 +396,206 @@ func TestPrepare8HumanBackupPrerequisiteRemainsAdvisory(t *testing.T) {
 	var result map[string]any
 	if err := json.Unmarshal(output.Bytes(), &result); err != nil || len(result) != 3 {
 		t.Fatalf("JSON report changed: %s (%v)", output, err)
+	}
+}
+
+func TestEightPatchUpdateSkipsOnlySevenPreparation(t *testing.T) {
+	root, _, _ := initRecoveryUpdateRepo(t)
+	if err := os.WriteFile(filepath.Join(root, "admin_ui", "backend", "main.py"), []byte("from src import __version__\napp = FastAPI(version=__version__)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runLocalGit(t, "add", "admin_ui/backend/main.py")
+	os.MkdirAll(filepath.Join(root, "src"), 0700)
+	os.WriteFile(filepath.Join(root, "src", "__init__.py"), []byte("__version__ = \"8.0.0\"\n"), 0600)
+	runLocalGit(t, "add", "src/__init__.py")
+	runLocalGit(t, "commit", "-m", "installed eight")
+	if err := os.WriteFile(filepath.Join(root, "admin_ui", "backend", "main.py"), []byte("from src import __version__\napp = FastAPI(version=__version__)\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runLocalGit(t, "add", "admin_ui/backend/main.py")
+	if err := os.WriteFile(filepath.Join(root, "Dockerfile"), []byte("FROM scratch\n# patch fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runLocalGit(t, "add", "Dockerfile")
+	os.WriteFile(filepath.Join(root, "src", "__init__.py"), []byte("__version__ = \"8.0.2\"\n"), 0600)
+	runLocalGit(t, "add", "src/__init__.py")
+	runLocalGit(t, "commit", "-m", "patch eight")
+	target, _ := gitRevParse("HEAD")
+	runLocalGit(t, "reset", "--hard", "HEAD~1")
+	old := preparationCommand
+	t.Cleanup(func() { preparationCommand = old })
+	preparationCommand = func(preparationOptions) (json.RawMessage, error) {
+		t.Fatal("8.x patch entered 7.x census")
+		return nil, nil
+	}
+	admission, err := prepareMajorUpdate(root, "main", target)
+	if err != nil || admission != nil {
+		t.Fatalf("normal 8.x update must retain normal safety path: %v %v", admission, err)
+	}
+	// The bypass does not bypass final capacity, lease exclusion or idle proof.
+	t.Setenv("AAVA_UPDATE_RESOLVED_SHA", target)
+	t.Setenv("AAVA_UPDATE_FORCE_ACTIVE_CALLS", "false")
+	withDockerActionState(t, "ai_engine\n", map[string]bool{"ai_engine": true})
+	preflights := 0
+	checkUpdateResources = func(_ string, _ []string, _, _ string, preliminary bool, _ *resourcePreflightReport) error {
+		preflights++
+		if !preliminary {
+			if release, err := acquireUpdateLock(root); err == nil {
+				release()
+				t.Fatal("final preflight ran outside update lease")
+			}
+		}
+		return nil
+	}
+	oldCalls := queryActiveCallsForUpdate
+	t.Cleanup(func() { queryActiveCallsForUpdate = oldCalls })
+	queryActiveCallsForUpdate = func() (int, bool, error) { return 1, true, nil }
+	if err := runUpdate(); err == nil || !strings.Contains(err.Error(), "active call") {
+		t.Fatalf("8.x patch waived idle safety: %v", err)
+	}
+	if preflights < 2 {
+		t.Fatal("8.x patch waived capacity preflight")
+	}
+	if _, err := os.Stat(filepath.Join(root, ".agent", "updates", "update.lock")); !os.IsNotExist(err) {
+		t.Fatal("8.x refusal retained finished lock")
+	}
+}
+
+func TestFutureMajorCannotSkipPreparation(t *testing.T) {
+	oldTarget := preparationTarget
+	oldSkip := updateSkipPrepare
+	t.Cleanup(func() { preparationTarget = oldTarget; updateSkipPrepare = oldSkip })
+	preparationTarget = func(string, string) (int, error) { return 9, nil }
+	updateSkipPrepare = true
+	if _, err := prepareMajorUpdate(t.TempDir(), "main", strings.Repeat("a", 40)); err == nil || !strings.Contains(err.Error(), "future major") {
+		t.Fatalf("future major bypassed admission: %v", err)
+	}
+}
+
+func TestPrepare8ConfigurationAdvisoryHumanOnly(t *testing.T) {
+	initRecoveryUpdateRepo(t)
+	command, _, err := rootCmd.Find([]string{"prepare-8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := preparationCommand
+	output := &bytes.Buffer{}
+	command.SetOut(output)
+	t.Cleanup(func() {
+		preparationCommand = old
+		command.SetOut(nil)
+		_ = command.Flags().Set("ref", "v8.0.0")
+		_ = command.Flags().Set("json", "false")
+	})
+	_ = command.Flags().Set("ref", "main")
+	notice := "The Agents and settings check is advisory for this upgrade. AVA 8.0 validates your settings at startup. If startup fails, restore from your recovery backup."
+	for _, state := range []string{"pass", "not_observed", "attention", "fail"} {
+		raw := json.RawMessage(`{"items":[{"id":"config_agents","state":"` + state + `","reason":"config_inputs_unavailable"}],"backup":{"state":"verified"},"can_record":true}`)
+		preparationCommand = func(options preparationOptions) (json.RawMessage, error) { return raw, nil }
+		output.Reset()
+		_ = command.Flags().Set("json", "true")
+		if err := command.RunE(command, nil); err != nil {
+			t.Fatal(err)
+		}
+		if strings.TrimSpace(output.String()) != string(raw) {
+			t.Fatalf("JSON changed: %s", output)
+		}
+		output.Reset()
+		_ = command.Flags().Set("json", "false")
+		if err := command.RunE(command, nil); err != nil {
+			t.Fatal(err)
+		}
+		expected := 1
+		if state == "pass" {
+			expected = 0
+		}
+		if strings.Count(output.String(), notice) != expected {
+			t.Fatalf("state %s advisory mismatch: %s", state, output)
+		}
+	}
+}
+
+func TestPreparationAdapterIgnoresCallerEnvironment(t *testing.T) {
+	t.Setenv("PRIVATE_TEST_KEY", "caller-only-secret")
+	output, err := preparationAdapter([]byte(`{"kind":"process_presence","names":["PRIVATE_TEST_KEY"],"environment":{}}`))
+	raw, _ := json.Marshal(output)
+	if err != nil || !strings.Contains(string(raw), `"state":"unset"`) {
+		t.Fatalf("caller shell affected facts: %s %v", raw, err)
+	}
+}
+func TestPreparationAdapterUsesEngineEnvironment(t *testing.T) {
+	t.Setenv("PRIVATE_TEST_KEY", "")
+	if err := os.Unsetenv("PRIVATE_TEST_KEY"); err != nil {
+		t.Fatal(err)
+	}
+	output, err := preparationAdapter([]byte(`{"kind":"process_presence","names":["PRIVATE_TEST_KEY"],"environment":{"PRIVATE_TEST_KEY":"engine-only-secret"}}`))
+	raw, _ := json.Marshal(output)
+	if err != nil || strings.Contains(string(raw), "engine-only-secret") || !strings.Contains(string(raw), `"state":"nonempty"`) {
+		t.Fatalf("wrong engine projection: %s %v", raw, err)
+	}
+}
+
+func TestPreparationAdapterBoundsEnginePresence(t *testing.T) {
+	for _, raw := range []string{
+		`{"kind":"process_presence","names":["BAD-NAME"],"environment":{}}`,
+		`{"kind":"process_presence","names":["KEY","KEY"],"environment":{}}`,
+	} {
+		if _, err := preparationAdapter([]byte(raw)); err == nil {
+			t.Fatalf("accepted invalid presence request: %s", raw)
+		}
+	}
+}
+
+func TestPreparationAdapterExactYAMLNullFacts(t *testing.T) {
+	for _, value := range []string{"null", "Null", "NULL", "~", " \tNull\n", "nUlL", "null-value", "true", "0", "synthetic-private-key", " ", ""} {
+		expected := value == "null" || value == "Null" || value == "NULL" || value == "~" || value == " "
+		request, _ := json.Marshal(map[string]any{"kind": "process_presence", "names": []string{"CUSTOM_KEY"}, "environment": map[string]string{"CUSTOM_KEY": value}})
+		output, err := preparationAdapter(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fact := output["CUSTOM_KEY"].(map[string]any)
+		flag, _ := fact["yaml_null"].(bool)
+		if flag != expected {
+			t.Fatalf("yaml null flag mismatch: %v", fact)
+		}
+		raw, _ := json.Marshal(output)
+		if strings.Contains(string(raw), "synthetic-private-key") {
+			t.Fatal("source value escaped projection")
+		}
+	}
+}
+
+func TestPreparationAdapterScalarClasses(t *testing.T) {
+	for raw, want := range map[string]string{"null": "null", " ": "null", "\u00a0null\u00a0": "truthy", "false": "falsy", "0": "falsy", "[]": "falsy", "{}": "falsy", "' '": "blank", "''": "falsy", "'false'": "truthy", "123abc": "truthy", "0abcd": "truthy", "123e4567-e89b-12d3-a456-426614174000": "truthy", "1e3": "unknown", "yes": "unknown", "!!str null": "unknown", "&a null": "unknown", "null\nx: y": "unknown"} {
+		request, _ := json.Marshal(map[string]any{"kind": "process_presence", "names": []string{"KEY"}, "environment": map[string]string{"KEY": raw}})
+		output, err := preparationAdapter(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fact := output["KEY"].(map[string]any)
+		if fact["yaml_value"] != want {
+			t.Fatalf("scalar class mismatch: got %v want %s", fact["yaml_value"], want)
+		}
+		if flag, _ := fact["yaml_null"].(bool); flag != (want == "null") {
+			t.Fatal("null marker mismatch")
+		}
+	}
+}
+
+func TestPreparationAdapterQuotedScalarWitness(t *testing.T) {
+	for raw, safe := range map[string]bool{"ordinary-key": true, "false": true, "0": true, "\u00a0null\u00a0": true, "a\tb": true, "$EMPTY": false, "${SET}": false, "synthetic-private-\"broken": false, "synthetic-private-'broken": false, "a\\b": false, "\u2028": false, "\u2029": false} {
+		request, _ := json.Marshal(map[string]any{"kind": "process_presence", "names": []string{"KEY"}, "environment": map[string]string{"KEY": raw}})
+		output, err := preparationAdapter(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fact := output["KEY"].(map[string]any)
+		if fact["yaml_quoted_safe"] != safe {
+			t.Fatal("quoted scalar witness mismatch")
+		}
+		if strings.Contains(raw, "$") && fact["yaml_value"] != "unknown" {
+			t.Fatal("second expansion classified")
+		}
 	}
 }

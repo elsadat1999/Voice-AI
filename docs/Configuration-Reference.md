@@ -427,7 +427,7 @@ Applies when `audio_transport: websocket` (opt-in; see [WebSocket Transport](Web
 - websocket_media.fallback_format: `ulaw` | `alaw` | `slin` | `slin16` (default `ulaw`); used when the profile does not pin a wire format.
 - websocket_media.control_format: `json` | `auto` | `plain` (default `json`). Explicit `plain` is experimental and limited to Asterisk 20.17.0. `auto` opts into plain on exactly 20.17.0 and selects JSON on 20.18+, 22.8+, or 23.2+; unsupported release lines fail closed. See the Transports section above.
 - websocket_media.direction: `both` (only value).
-- websocket_media.output_pacing: `legacy` | `asterisk` (default `legacy`). Select in **Advanced Settings → Audio Transport → WebSocket → Output pacing**; the readiness card distinguishes saved and running modes. Experimental issue #808 mode: `asterisk` forwards buffered streaming media ahead and bypasses optional OpenAI/Grok provider pacers on call-owned instances. Asterisk owns playback timing; XOFF/XON and correlated completion remain active. Other transports keep their pacing. Requires engine restart after call drain. Remove this field entirely before downgrading to older strict schemas. See [reporter testing](ISSUE_808_TESTING.md).
+- websocket_media.output_pacing: `legacy` | `asterisk` (default `legacy`). Select in **Advanced Settings → Audio Transport → WebSocket → Output pacing**; the readiness card distinguishes saved and running modes. Experimental issue #808 mode: `asterisk` forwards buffered streaming media ahead and bypasses optional OpenAI/Grok provider pacers on call-owned instances. Asterisk owns playback timing; XOFF/XON and correlated completion remain active. Other transports keep their pacing. Requires engine restart after call drain. Remove this field entirely before downgrading to older strict schemas. See [reporter testing](contributing/references/ISSUE_808_TESTING.md).
 - websocket_media.handshake_timeout_ms: WebSocket open/close handshake timeout (default `5000`; 100–60000).
 - websocket_media.media_start_timeout_ms: Max wait for the per-call connection to become ready (`MEDIA_START`) before the call fails (default `5000`; 100–60000).
 - websocket_media.drain_timeout_ms: Max wait for queued playback to drain (e.g. farewell audio) before hangup proceeds (default `30000`; 1000–120000).
@@ -475,6 +475,8 @@ Tuning guidance:
 ## Streaming (downstream_mode=stream)
 
 Controls the pacing and robustness of streamed agent audio.
+
+Diagnostic audio capture is off by default. Set `DIAG_ENABLE_TAPS=true` in the engine environment to enable playback taps and full-call capture for troubleshooting. Playback taps use `DIAG_TAP_OUTPUT_DIR`, which defaults to `/tmp/ai-engine-taps`. Full-call captures use `/tmp/ai-engine-captures/<call_id>/`. Disabling capture stops new writes and preserves existing recordings.
 
 - streaming.sample_rate: Output sample rate (typically 8000 for telephony).
 - streaming.jitter_buffer_ms: 80–150 ms. Higher = more robust to jitter, slightly higher latency.
@@ -661,6 +663,35 @@ Modular OpenAI pipeline components use `type: openai` provider blocks:
 - `openai_llm`: Chat Completions (`chat_base_url`, `chat_model`)
 - `openai_stt`: Speech-to-Text via `audio/transcriptions` (`stt_base_url`, `stt_model`)
 - `openai_tts`: Text-to-Speech via `audio/speech` (`tts_base_url`, `tts_model`, `voice`, `response_format`)
+
+#### Optional prompt prefill for self-hosted servers
+
+A self-hosted OpenAI-compatible server (llama.cpp `llama-server`, vLLM and similar)
+with a cold prompt cache reads the whole system prompt and tool schemas on the
+caller's first turn. With a long prompt on a CPU-offloaded model that can add
+several seconds to the first reply. Setting
+`pipelines.<name>.options.llm.prefill_prompt: true` (off by default) makes the
+`openai_llm` adapter send a 1-token request with the call's system prompt and
+tools when the call opens, while the greeting plays, so the server caches that
+prefix. The first real request waits for it (at most 12 s), then goes ahead
+either way; a failed prefill is logged and changes nothing else. The value must be
+a boolean (`true`/`false`, or `yes`/`no`, `on`/`off`, `1`/`0`); anything else is
+ignored with a warning. Leave it off for hosted APIs, where it costs an extra
+request and their own caching applies; the adapter logs a warning once when it is
+enabled against `api.openai.com`, `api.groq.com`, `openrouter.ai` or
+`api.together.xyz`.
+
+```yaml
+pipelines:
+  local_hybrid:
+    stt: local_stt
+    llm: openai_llm
+    tts: local_tts
+    options:
+      llm:
+        chat_base_url: http://127.0.0.1:8081/v1
+        prefill_prompt: true
+```
 
 Public OpenAI endpoints require an API key. Configure a provider-scoped
 `api_key_file`, `api_key_env`, or an `api_key` reference such as

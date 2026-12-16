@@ -19,6 +19,17 @@ def _version(value):
     return tuple(map(int, value.split('.')))
 
 
+def _observed_cli_version(value):
+    """Order only stable and bounded alphaN/betaN/rcN CLI identities against stable floors."""
+    if type(value) is not str:
+        raise ValueError('Invalid observed CLI version.')
+    match = re.fullmatch(r'((?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5})\.(?:0|[1-9][0-9]{0,5}))(?:-(alpha|beta|rc)(?:0|[1-9][0-9]{0,5}))?', value)
+    if match is None:
+        raise ValueError('Invalid observed CLI version.')
+    # Prereleases sort below the same stable core and above older cores.
+    return _version(match.group(1)) + (0 if match.group(2) else 1,)
+
+
 def _runtime_version(value):
     """Accept bounded vendor suffixes on observed Docker/Compose versions."""
     if type(value) is not str:
@@ -58,7 +69,7 @@ def parse_readiness(raw, *, target_commit, source_version, cli_version,
             return unknown
         if type(value['schema_version']) is not int or value['schema_version'] != READINESS_SCHEMA_VERSION:
             return unknown
-        if value['target_version'] != target_version or target_version != '8.0.0':
+        if value['target_version'] != target_version or target_version not in ('8.0.0', '8.0.1', '8.0.2'):
             return unknown
         target = _version(value['target_version'])
         minimum = _version(value['min_source_version'])
@@ -74,9 +85,9 @@ def parse_readiness(raw, *, target_commit, source_version, cli_version,
         notes = value['notes']
         if type(notes) is not list or any(type(n) is not str or n not in NOTE_IDS for n in notes) or len(notes) != len(set(notes)):
             return unknown
-        floors = (minimum, _version(value['cli_min_version']),
+        floors = (minimum, _version(value['cli_min_version']) + (1,),
                   _version(value['docker_min']), _version(value['compose_min']))
-        versions = (_version(source_version), _version(cli_version),
+        versions = (_version(source_version), _observed_cli_version(cli_version),
                     _runtime_version(docker_version), _runtime_version(compose_version))
         ready = all(current >= floor for current, floor in zip(versions, floors))
         return dict(state='pass' if ready else 'fail',

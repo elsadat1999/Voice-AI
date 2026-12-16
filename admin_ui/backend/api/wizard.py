@@ -28,7 +28,9 @@ import zipfile
 
 logger = logging.getLogger(__name__)
 from settings import ENV_PATH, CONFIG_PATH, LOCAL_CONFIG_PATH, ensure_env_file, PROJECT_ROOT
-from services.fs import upsert_env_vars, atomic_write_text
+from services.env_writes import upsert_env_vars
+from src.utils.provider_catalog import provider_default
+from services.fs import atomic_write_text
 from services.saved_ari import ARI_PASSWORD_ENV, saved_ari_password
 from dotenv import dotenv_values
 from api.models_catalog import (
@@ -69,7 +71,9 @@ async def _discover_google_live_model(api_key: str) -> Optional[str]:
             data = response.json()
             models = data.get("models", [])
             live_models = _extract_google_live_models(models)
-            return _select_google_live_model(live_models)
+            # Setup has no explicit model picker. Gemini 4 requires an
+            # operator selection in the Google Live provider form.
+            return _select_google_live_model([m for m in live_models if m != "gemini-4-live"])
     except Exception:
         return None
 
@@ -483,6 +487,7 @@ class DownloadJob:
     running: bool = True
     completed: bool = False
     error: Optional[str] = None
+    finished_at: Optional[float] = None
     output: List[str] = field(default_factory=list)
     progress: Dict[str, Any] = field(
         default_factory=lambda: {
@@ -558,6 +563,7 @@ def _job_finish(job_id: str, *, completed: bool, error: Optional[str] = None) ->
         job.running = False
         job.completed = bool(completed)
         job.error = error
+        job.finished_at = time.time()
 
 
 def setup_host_symlink() -> dict:
@@ -1014,10 +1020,11 @@ async def start_engine(action: str = "start"):
         # host path so Compose's relative bind mounts resolve on the Docker host.
         from api.system import (
             _compose_service_command,
-            _project_host_root_from_admin_ui_container,
+            _compose_operation_binding,
             _run_updater_ephemeral,
         )
-        host_root = _project_host_root_from_admin_ui_container()
+        binding = _compose_operation_binding("ai_engine")
+        host_root = binding["host_root"]
         needs_build = action == "rebuild" or not container_exists
         if needs_build:
             add_step("build", "running", "Building AI Engine image (this may take 1-2 minutes)...")
@@ -1026,7 +1033,7 @@ async def start_engine(action: str = "start"):
                 host_root,
                 env={"PROJECT_ROOT": host_root},
                 command=_compose_service_command(
-                    "ai_engine", build=True, build_only=True, no_cache=action == "rebuild",
+                    "ai_engine", build=True, build_only=True, no_cache=action == "rebuild", binding=binding,
                 ),
                 timeout_sec=300,
             )
@@ -1047,7 +1054,7 @@ async def start_engine(action: str = "start"):
             host_root,
             env={"PROJECT_ROOT": host_root},
             command=_compose_service_command(
-                "ai_engine", build=False, recreate=container_exists,
+                "ai_engine", build=False, recreate=container_exists, binding=binding,
             ),
             timeout_sec=60,
         )
@@ -1091,6 +1098,9 @@ async def start_engine(action: str = "start"):
             "steps": steps,
             "media_setup": media_setup
         }
+    except HTTPException:
+        # Verified binding refusals already contain the safe reason and host guidance.
+        raise
     except Exception:
         logger.exception("Engine startup failed")
         message = "Engine startup failed. Check Admin UI container logs and retry."
@@ -2116,7 +2126,8 @@ async def download_selected_models(selection: ModelSelection):
             _job_output(job.id, f"❌ Error: {e}")
     
     # Start download thread
-    thread = threading.Thread(target=run_downloads, daemon=True)
+    from services.config_actor import current_actor, run_as_actor
+    thread = threading.Thread(target=run_as_actor, args=(current_actor(), run_downloads), daemon=True)
     thread.start()
     
     total_mb = (
@@ -2261,7 +2272,7 @@ async def start_local_ai_server():
     """
     from api.system import (
         _compose_service_command,
-        _project_host_root_from_admin_ui_container,
+        _compose_operation_binding,
         _run_updater_ephemeral,
     )
     
@@ -2295,7 +2306,8 @@ async def start_local_ai_server():
         return False
 
     try:
-        host_root = _project_host_root_from_admin_ui_container()
+        binding = _compose_operation_binding("local_ai_server")
+        host_root = binding["host_root"]
         print(f"DEBUG: Using host project root: {host_root}")
 
         rebuild_required = _needs_rebuild()
@@ -2307,7 +2319,7 @@ async def start_local_ai_server():
                 _run_updater_ephemeral,
                 host_root,
                 env={"PROJECT_ROOT": host_root},
-                command=_compose_service_command("local_ai_server", build=True),
+                command=_compose_service_command("local_ai_server", build=True, binding=binding),
                 timeout_sec=1800,  # 30 min for GPU builds
             )
             if code == 0:
@@ -2329,7 +2341,7 @@ async def start_local_ai_server():
             _run_updater_ephemeral,
             host_root,
             env={"PROJECT_ROOT": host_root},
-            command=_compose_service_command("local_ai_server", build=False),
+            command=_compose_service_command("local_ai_server", build=False, binding=binding),
             timeout_sec=120,
         )
         if code == 0:
@@ -2354,7 +2366,7 @@ async def start_local_ai_server():
                 _run_updater_ephemeral,
                 host_root,
                 env={"PROJECT_ROOT": host_root},
-                command=_compose_service_command("local_ai_server", build=True),
+                command=_compose_service_command("local_ai_server", build=True, binding=binding),
                 timeout_sec=1800,  # 30 min for GPU builds
             )
             if code2 == 0:
@@ -2622,9 +2634,9 @@ async def switch_local_model(request: ModelSwitchRequest):
                 k, v = update.split("=", 1)
                 updates_dict[k.strip()] = v.strip()
 
-            upsert_env_vars(
-                env_path,
-                updates_dict,
+            from services.config_actor import run_actor_io
+            await run_actor_io(
+                upsert_env_vars, env_path, updates_dict,
                 header="Model switch from Dashboard",
             )
         except Exception as e:
@@ -2681,20 +2693,26 @@ class AsteriskConnection(BaseModel):
 
 @router.post("/validate-key")
 async def validate_api_key(validation: ApiKeyValidation):
-    """Validate an API key by testing it against the provider's API"""
+    provider = validation.provider.lower()
+    if provider not in {"openai", "groq", "deepgram", "google", "elevenlabs", "grok"}:
+        return {"valid": False, "error": "Unknown provider"}
+    credential = validation.api_key
+    if credential is None:
+        field = "xai_key" if provider == "grok" else f"{provider}_key"
+        try:
+            credential = dotenv_values(ENV_PATH).get(_WIZARD_CREDENTIALS[field])
+        except (OSError, UnicodeError):
+            return {"valid": False, "error": "Could not read provider configuration"}
+    credential = (credential or "").strip()
+    return await _validate_api_key(validation, credential)
+
+
+async def _validate_api_key(validation: ApiKeyValidation, api_key: str):
+    from services.checklist import note_verification
+    provider = validation.provider.lower()
+    response = None
     try:
         import httpx
-        
-        provider = validation.provider.lower()
-        api_key = validation.api_key
-        if api_key is None:
-            field = "xai_key" if provider == "grok" else f"{provider}_key"
-            # Only the fixed provider endpoints below may consume saved credentials.
-            if provider not in {"openai", "groq", "deepgram", "google", "elevenlabs", "grok"}:
-                return {"valid": False, "error": "Unknown provider"}
-            api_key = dotenv_values(ENV_PATH).get(_WIZARD_CREDENTIALS[field])
-        api_key = (api_key or "").strip()
-        
         if not api_key:
             return {"valid": False, "error": "API key is empty"}
         
@@ -2833,7 +2851,15 @@ async def validate_api_key(validation: ApiKeyValidation):
     except httpx.TimeoutException:
         return {"valid": False, "error": "Connection timeout"}
     except Exception:
+        response = None
         return {"valid": False, "error": "Provider validation failed."}
+    finally:
+        if api_key:
+            status = response.status_code if response is not None else None
+            denied = status in (401, 403) or (provider == "google" and status == 400)
+            observed = True if status == 200 else (False if denied else None)
+            await note_verification(provider, api_key, observed)
+
 
 @router.post("/validate-connection")
 async def validate_asterisk_connection(conn: AsteriskConnection):
@@ -3016,7 +3042,7 @@ async def save_setup_config(config: SetupConfig):
     selected_google_live_model = GOOGLE_LIVE_DEFAULT_MODEL
     if config.provider == "google_live":
         discovered_model = await _discover_google_live_model(config.google_key or saved["GOOGLE_API_KEY"])
-        if discovered_model:
+        if discovered_model and discovered_model.removeprefix("models/") != "gemini-4-live":
             selected_google_live_model = discovered_model
             logger.info("Resolved Google Live model for setup: %s", selected_google_live_model)
         else:
@@ -3044,6 +3070,15 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
         timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         from services.onboarding import write_state, effective_config
         yaml_config = effective_config()
+        google_model_pinned = False
+        if config.provider == "google_live" and os.path.isfile(LOCAL_CONFIG_PATH):
+            # The effective model alone cannot distinguish a shipped default
+            # from an operator explicitly pinning that same model.
+            from api.config import _safe_load_no_duplicates
+            with open(LOCAL_CONFIG_PATH, "r", encoding="utf-8") as stream:
+                local = _safe_load_no_duplicates(stream.read()) or {}
+            local_google = (local.get("providers") or {}).get("google_live") or {}
+            google_model_pinned = bool(local_google.get("llm_model"))
         # 1. Update .env
         env_updates = {
             "ASTERISK_HOST": config.asterisk_host,
@@ -3052,8 +3087,6 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
             "ASTERISK_ARI_SCHEME": config.asterisk_scheme,
             "ASTERISK_ARI_SSL_VERIFY": "true" if config.asterisk_ssl_verify else "false",
             "AI_NAME": config.ai_name,
-            "AI_ROLE": config.ai_role,
-            "GREETING": config.greeting,
         }
         if config.asterisk_password is not None:
             env_updates[ARI_PASSWORD_ENV] = config.asterisk_password
@@ -3198,12 +3231,10 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
 
         # Back up only after pure validation. A failed multi-file save must never
         # retain a previously verified marker once configuration writes begin.
-        if os.path.exists(ENV_PATH):
-            shutil.copy2(ENV_PATH, f"{ENV_PATH}.bak.{timestamp}")
         if os.path.exists(CONFIG_PATH):
             shutil.copy2(CONFIG_PATH, f"{CONFIG_PATH}.bak.{timestamp}")
         write_state("in_progress")
-        upsert_env_vars(ENV_PATH, env_updates, header="Setup Wizard")
+        upsert_env_vars(ENV_PATH, env_updates, header="Setup Wizard", backup=True)
 
         # 2. Update ai-agent.yaml - APPEND MODE
         # If provider already exists, just enable it and update greeting
@@ -3244,7 +3275,7 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         # 2026-05-12 and removed gpt-4o-realtime-preview-* on
                         # 2026-05-07. See docs/MIGRATION.md.
                         "api_version": "ga",
-                        "model": "gpt-realtime",
+                        "model": provider_default("openai_realtime", "model"),
                         "voice": "alloy",
                         "input_encoding": "ulaw",
                         "input_sample_rate_hz": 8000,
@@ -3258,9 +3289,6 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                             "create_response": True
                         }
                     })
-                # Always update greeting and instructions
-                providers["openai_realtime"]["greeting"] = config.greeting
-                providers["openai_realtime"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise. Always speak your responses out loud."
                 
             elif config.provider == "deepgram":
                 providers.setdefault("deepgram", {})["enabled"] = True
@@ -3275,8 +3303,6 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         "output_encoding": "mulaw",
                         "output_sample_rate_hz": 8000
                     })
-                providers["deepgram"]["greeting"] = config.greeting
-                providers["deepgram"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise."
                 
             elif config.provider == "google_live":
                 providers.setdefault("google_live", {})["enabled"] = True
@@ -3294,9 +3320,14 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         "type": "full",
                         "capabilities": ["stt", "llm", "tts"]
                     })
-                providers["google_live"]["llm_model"] = selected_google_live_model
-                providers["google_live"]["greeting"] = config.greeting
-                providers["google_live"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise."
+                # Discovery uses the Developer key. Do not replace a saved model
+                # (especially a Vertex selection) when setup is run again.
+                google = providers["google_live"]
+                if google.get("use_vertex_ai"):
+                    if not google.get("llm_model"):
+                        google["llm_model"] = GOOGLE_LIVE_DEFAULT_MODEL
+                elif not google_model_pinned and google.get("llm_model") in (None, "", GOOGLE_LIVE_DEFAULT_MODEL):
+                    google["llm_model"] = selected_google_live_model
 
             elif config.provider == "elevenlabs_agent":
                 providers.setdefault("elevenlabs_agent", {})["enabled"] = True
@@ -3339,8 +3370,6 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         },
                         "session_warn_after_seconds": 1680,  # 28-minute AVA warning threshold
                     })
-                providers["grok"]["greeting"] = config.greeting
-                providers["grok"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise. Always speak your responses out loud."
 
             elif config.provider == "local":
                 providers.setdefault("local", {})["enabled"] = True
@@ -3353,8 +3382,6 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         "response_timeout_sec": 10.0,
                         "chunk_ms": 320
                     })
-                providers["local"]["greeting"] = config.greeting
-                providers["local"]["instructions"] = f"You are {config.ai_name}, a {config.ai_role}. Be helpful and concise."
 
             elif config.provider == "local_hybrid":
                 # local_hybrid is a PIPELINE (Local STT + Cloud/Local LLM + Local TTS)
@@ -3394,7 +3421,7 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                         providers["openai_llm"].update({
                             "api_key": "${OPENAI_API_KEY}",
                             "chat_base_url": "https://api.openai.com/v1",
-                            "chat_model": "gpt-4o-mini",
+                            "chat_model": provider_default("openai", "chat_model"),
                             "type": "openai",
                             "capabilities": ["llm"],
                         })
@@ -3491,19 +3518,17 @@ def _save_setup_config_locked(config: SetupConfig, selected_google_live_model: s
                     )
                     local_override = {}
 
+            if google_model_pinned:
+                # Minimal diffs otherwise erase explicit pins equal to the base.
+                local_override.setdefault("providers", {}).setdefault("google_live", {})["llm_model"] = (
+                    providers["google_live"]["llm_model"]
+                )
             local_content = yaml.dump(local_override, default_flow_style=False, sort_keys=False)
-            try:
-                from api.config import _keep_local_comments
-
-                with open(LOCAL_CONFIG_PATH, "rb") as f:
-                    local_content = _keep_local_comments(f.read(), local_content)
-            except Exception:
-                pass  # No local file yet, or helper unavailable: write the plain dump
-            atomic_write_text(
-                LOCAL_CONFIG_PATH,
-                local_content,
-                mode_from_existing=True,
-            )
+            from services.config_actor import current_actor
+            from services.config_writers import write_yaml
+            write_yaml(local_content, path=LOCAL_CONFIG_PATH, actor=current_actor(), summary="Setup saved")
+            from api.config import record_pipeline_edits
+            record_pipeline_edits(pre_edit_config.get("pipelines"), yaml_config)
 
         # Seed only a genuinely empty, non-legacy install. This is independent of
         # YAML write success; pending Contexts remain reserved for the engine's

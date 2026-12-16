@@ -2,7 +2,8 @@
 
 This file runs from the CLI's private embedded bundle. Native Go adapters own
 YAML/dotenv decoding through a bounded private pipe. No installed Python code is
-imported, no archive is opened, and prepare-8 never changes installation state.
+imported and no archive is opened. prepare-8 never changes application settings
+or call data; its report may create the private preparation directory.
 """
 import argparse
 import ast
@@ -13,6 +14,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import pwd
 from pathlib import Path
 import re
 import secrets
@@ -41,10 +43,36 @@ PREFIX = 'com.docker.compose.'
 SHA = re.compile('[0-9a-f]{40}')
 CONTROL_FD = None
 SAFE_ITEMS = ('server', 'ownership', 'accounts', 'config_agents', 'active_calls')
+REQUIRED_ITEMS = ('server', 'ownership', 'accounts', 'active_calls')
 
 
 class Refused(ValueError):
     pass
+
+
+class DataOwnerMismatch(Refused):
+    pass
+
+
+def installer_data(info):
+    # install.sh shares the setgid directory with the host Asterisk account.
+    # Do not guess its numeric group or extend this exception to remapped IDs.
+    if (stat.S_ISDIR(info.st_mode) and info.st_uid == 1000 and info.st_gid > 0
+            and stat.S_IMODE(info.st_mode) == 0o2775):
+        try:
+            return pwd.getpwnam('asterisk').pw_gid == info.st_gid
+        except (KeyError, OSError):
+            pass
+    return False
+
+
+def check_data_owner(info, admin_ids):
+    if admin_ids == [info.st_uid, info.st_gid]:
+        return
+    if admin_ids == [1000, 1000] and installer_data(info):
+        return
+    raise DataOwnerMismatch('Check data/ ownership. Expected the Admin user and group or the standard '
+                            'installer layout with the Asterisk group. See the upgrade guide.')
 
 
 class AdmissionUncertain(Refused):
@@ -103,34 +131,55 @@ def read_tree(root, commit, path, maximum):
     return git(root, 'show', reference, maximum=maximum)
 
 
+def declared_version(raw, read_metadata):
+    """Resolve only a literal or the declared src version, without executing code."""
+    tree = ast.parse(raw)
+    values = [key.value for node in ast.walk(tree)
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'FastAPI'
+              for key in node.keywords if key.arg == 'version']
+    if len(values) != 1:
+        raise ValueError('ambiguous application version')
+    value = values[0]
+    if isinstance(value, ast.Name) and value.id == '__version__':
+        imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == 'src'
+                   for alias in node.names if alias.name == '__version__' and alias.asname is None]
+        if len(imports) != 1 or any(isinstance(node, ast.Name) and node.id == '__version__' and isinstance(node.ctx, ast.Store) for node in ast.walk(tree)):
+            raise ValueError('unverified application version binding')
+        metadata = ast.parse(read_metadata())
+        assignments = [node for node in metadata.body if isinstance(node, ast.Assign)
+                       and any(isinstance(target, ast.Name) and target.id == '__version__' for target in node.targets)]
+        if len(assignments) != 1 or len(assignments[0].targets) != 1:
+            raise ValueError('ambiguous source version')
+        value = assignments[0].value
+    text = getattr(value, 's', getattr(value, 'value', None)) if isinstance(value, getattr(ast, 'Str', getattr(ast, 'Constant', ()))) else None
+    if not isinstance(text, str) or re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', text) is None:
+        raise ValueError('unverified application version')
+    return text
+
+
 def tree_version(root, commit):
-    tree = ast.parse(read_tree(root, commit, 'admin_ui/backend/main.py', 256*1024))
-    versions = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'FastAPI':
-            for key in node.keywords:
-                if key.arg == 'version' and isinstance(key.value, getattr(ast, "Str", getattr(ast, "Constant", ()))):
-                    versions.append(getattr(key.value, "s", getattr(key.value, "value", None)))
-    require(len(versions) == 1 and type(versions[0]) is str)
-    readiness._version(versions[0])
-    return versions[0]
+    try:
+        return declared_version(read_tree(root, commit, 'admin_ui/backend/main.py', 256*1024),
+            lambda: read_tree(root, commit, 'src/__init__.py', 4096))
+    except (ValueError, SyntaxError):
+        raise Refused('Cannot verify the selected application version.') from None
 
 
 def cli_meets_floor(actual, minimum):
     try:
-        return readiness._version(actual) >= readiness._version(minimum)
+        return readiness._observed_cli_version(actual) >= readiness._version(minimum) + (1,)
     except ValueError:
         return False
 
 
 def require_source(version):
-    require((7, 7, 6) <= readiness._version(version) < (8, 0, 0),
-            'This server runs AVA '+version+'. Update to 7.7.6 first, run Prepare for 8.0, then update to 8.0. Nothing was changed.')
+    require((7, 7, 7) <= readiness._version(version) < (8, 0, 0),
+            'This server runs AVA '+version+'. Update to 7.7.7 first, run Prepare for 8.0, then update to 8.0. Use Updates → Advanced → release/7.7 or `agent update --ref v7.7.7`. Nothing was changed.')
 
 
 def can_admit(observations, target_state, *, skip_prepare=False):
     return ((target_state == 'pass' or skip_prepare)
-            and all(observations.get(name, {}).get('state') == 'pass' for name in SAFE_ITEMS))
+            and all(observations.get(name, {}).get('state') == 'pass' for name in REQUIRED_ITEMS))
 
 
 def adapter(kind, **values):
@@ -477,6 +526,11 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
     current_binding = None
     sources = None
     runtime = None
+    configuration_engine_dependent = False
+    runtime_changed = False
+    handles = []
+    family = None
+    database = None
     try:
         sources = Sources(root)
         runtime = snapshot(root)
@@ -484,7 +538,7 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
         require(data_fd is not None)
         data_info = os.fstat(data_fd)
         require(data_info.st_dev == os.fstat(sources.directories[()][0]).st_dev and not data_info.st_mode & 0o002)
-        require(runtime['admin_host_ids'] == [data_info.st_uid,data_info.st_gid])
+        check_data_owner(data_info, runtime['admin_host_ids'])
         observations['server'] = dict(state='pass', reason='server_available', checked_at=checked)
         observations['ownership'] = dict(state='pass', reason='ownership_matches', checked_at=checked)
         admin_env = environment(runtime['services']['admin_ui']['Config']['Env'])
@@ -495,9 +549,7 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
             observations['accounts'] = report.assess_accounts(json.loads(raw_users), checked_at=checked)
         inputs,references = source_metadata(sources)
         database = agents_database(root, runtime, sources)
-        handles = []
         connection = None
-        family = None
         try:
             family = report._family_witness(database, handles)
             connection = sqlite3.connect(database.as_uri()+'?mode=ro', uri=True, timeout=.25, isolation_level=None)
@@ -505,75 +557,154 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
             reason, counts = report._agent_rows(connection, deadline)
             if reason in ('agents_readable', 'agents_missing'):
                 facts = report._agent_configuration(connection, deadline)
+                baseline = report.assess_configuration(dict(inputs, schema_version=2,
+                    environment=dict(schema_version=2, source_state='observed', process_profile='engine_container',
+                        process={}, file=dict(schema_version=1, source_state='observed',
+                            parser_profile='go_cli_first_binding', values={}))), facts, checked_at=checked)
+                engine_independent = baseline['reason'] in report.ENGINE_INDEPENDENT_REASONS
+                if engine_independent:
+                    # An early static conclusion still needs its source/DB bracket.
+                    try:
+                        sources.check()
+                    except (OSError, ValueError):
+                        raise report._ChangedInput from None
+                    report._check_family(database, family, handles)
+                    observations['config_agents'] = baseline
                 required = report.configuration_requirements(inputs, facts)
+                if required.get('source_state') == 'too_large':
+                    raise report._OversizedInput
+                if required.get('source_state') == 'changed':
+                    raise report._ChangedInput
                 require(required.get('source_state') == 'observed')
                 credential_files(sources,inputs,references,required['file_fields'])
                 names = required['environment_names']
                 env = sources.read('.env', 256*1024) or b''
                 file_presence = adapter('env_metadata', source=base64.b64encode(env).decode('ascii'), names=names)
-                process = adapter('process_presence', names=names)
+                engine_env = environment(runtime['services']['ai_engine']['Config']['Env'])
+                process = adapter('process_presence', names=names,
+                    environment={name:engine_env.get(name) for name in names})
                 inputs = dict(inputs, schema_version=2, environment=dict(schema_version=2, source_state='observed',
-                    process_profile='caller_process', process=process, file=file_presence))
+                    process_profile='engine_container', process=process, file=file_presence))
                 observations['config_agents'] = report.assess_configuration(inputs, facts, checked_at=checked)
+                configuration_engine_dependent = not engine_independent
             else:
                 observations['config_agents'] = report._observation(reason, checked, counts)
             report._check_family(database, family, handles)
         finally:
             if connection is not None:
                 connection.close()
-            for fd in handles:
-                os.close(fd)
-        engine_env = environment(runtime['services']['ai_engine']['Config']['Env'])
-        inspected_env = runtime['services']['ai_engine']['Config']['Env']
-        main_yaml = report.expand_listener_yaml((sources.read('config/ai-agent.yaml') or b'').decode('utf-8'), inspected_env).encode()
-        local_yaml = report.expand_listener_yaml((sources.read('config/ai-agent.local.yaml') or b'').decode('utf-8'), inspected_env).encode()
-        listener = adapter('health_listener', main=base64.b64encode(main_yaml).decode('ascii'),
-                           local=base64.b64encode(local_yaml).decode('ascii'),
-                           environment={name:engine_env.get(name) for name in ('HEALTH_BIND_HOST','HEALTH_BIND_PORT')})
-        port = listener.get('port')
-        require(type(port) is int and 1 <= port <= 65535)
-        token = engine_env.get('HEALTH_API_TOKEN', '')
-        require(type(token) is str and len(token) <= 4096 and all(32 <= ord(c) < 127 for c in token))
-        headers = {'Authorization':'Bearer '+token} if token else {}
-        request = urllib.request.Request('http://127.0.0.1:'+str(port)+'/sessions/stats', headers=headers)
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(request, timeout=2) as response:
-            value = json.loads(response.read(65537))
-        count = value.get('active_calls')
-        require(type(count) is int and 0 <= count <= 10000 and type(value.get('sessions')) is list and len(value['sessions']) == count)
-        require(all(type(value.get(k)) is int and value[k] >= 0 for k in ('active_playbacks','provider_sessions')))
-        observations['active_calls'] = dict(state='pass' if count == 0 else 'attention', reason='calls_idle' if count == 0 else 'calls_active', checked_at=checked, reachable=True, counts={'active_calls':count})
-        chosen = runtime['selection']
-        inventory = sources.inventory(chosen['ordered_compose_files']+chosen['ordered_environment_files']+['.env','config/ai-agent.yaml','config/ai-agent.local.yaml'])
-        configuration = receipt.binding.configuration_binding(inventory, chosen)
-        if tool_identity is not None:
-            receipt.binding._tool(tool_identity)
-            maps = runtime['maps']
-            expected = dict(install_path=str(root), source_commit=source, tool=tool_identity, selection=chosen, configuration=configuration)
-            if set(maps)=={'uid_map','gid_map'}:
-                backup = receipt.read_receipts(root, expected, dict(maps, reader_uid=1000, reader_gid=1000,
-                    device=data_info.st_dev, visibility='host'), now=datetime.now(timezone.utc))
-            current_binding = dict(install_path=str(root), source_commit=source, target_ref=target_ref, target_commit=target_commit,
-                daemon_id=chosen['daemon_id'], project=chosen['project'],
-                selection_sha256=receipt.binding.digest_json(dict(schema_version=1, updates=selection, compose_selection_sha256=chosen['selection_sha256'])),
-                prior_runtime_sha256=chosen['prior_runtime_sha256'], configuration=configuration,
-                tool_sha256=receipt.binding.digest_json(tool_identity))
-        sources.check()
-        require(runtime == snapshot(root))
-        require(source == git(root, 'rev-parse', 'HEAD', maximum=64).decode('ascii').strip())
+        # Calls and receipt availability are independent of configuration.
+        try:
+            engine_env = environment(runtime['services']['ai_engine']['Config']['Env'])
+            inspected_env = runtime['services']['ai_engine']['Config']['Env']
+            main_yaml = report.expand_listener_yaml((sources.read('config/ai-agent.yaml') or b'').decode('utf-8'), inspected_env).encode()
+            local_yaml = report.expand_listener_yaml((sources.read('config/ai-agent.local.yaml') or b'').decode('utf-8'), inspected_env).encode()
+            listener = adapter('health_listener', main=base64.b64encode(main_yaml).decode('ascii'),
+                               local=base64.b64encode(local_yaml).decode('ascii'),
+                               environment={name:engine_env.get(name) for name in ('HEALTH_BIND_HOST','HEALTH_BIND_PORT')})
+            port = listener.get('port')
+            require(type(port) is int and 1 <= port <= 65535)
+            token = engine_env.get('HEALTH_API_TOKEN', '')
+            require(type(token) is str and len(token) <= 4096 and all(32 <= ord(c) < 127 for c in token))
+            headers = {'Authorization':'Bearer '+token} if token else {}
+            request = urllib.request.Request('http://127.0.0.1:'+str(port)+'/sessions/stats', headers=headers)
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(request, timeout=2) as response:
+                value = json.loads(response.read(65537))
+            count = value.get('active_calls')
+            require(type(count) is int and 0 <= count <= 10000 and type(value.get('sessions')) is list and len(value['sessions']) == count)
+            require(all(type(value.get(k)) is int and value[k] >= 0 for k in ('active_playbacks','provider_sessions')))
+            observations['active_calls'] = dict(state='pass' if count == 0 else 'attention', reason='calls_idle' if count == 0 else 'calls_active', checked_at=checked, reachable=True, counts={'active_calls':count})
+            chosen = runtime['selection']
+            inventory = sources.inventory(chosen['ordered_compose_files']+chosen['ordered_environment_files']+['.env','config/ai-agent.yaml','config/ai-agent.local.yaml'])
+            configuration = receipt.binding.configuration_binding(inventory, chosen)
+            if tool_identity is not None:
+                receipt.binding._tool(tool_identity)
+                maps = runtime['maps']
+                expected = dict(install_path=str(root), source_commit=source, tool=tool_identity, selection=chosen, configuration=configuration)
+                if set(maps)=={'uid_map','gid_map'}:
+                    backup = receipt.read_receipts(root, expected, dict(maps, reader_uid=1000, reader_gid=1000,
+                        device=data_info.st_dev, visibility='host'), now=datetime.now(timezone.utc))
+                current_binding = dict(install_path=str(root), source_commit=source, target_ref=target_ref, target_commit=target_commit,
+                    daemon_id=chosen['daemon_id'], project=chosen['project'],
+                    selection_sha256=receipt.binding.digest_json(dict(schema_version=1, updates=selection, compose_selection_sha256=chosen['selection_sha256'])),
+                    prior_runtime_sha256=chosen['prior_runtime_sha256'], configuration=configuration,
+                    tool_sha256=receipt.binding.digest_json(tool_identity))
+        except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError, subprocess.SubprocessError,
+                report._ChangedInput, report._OversizedInput, report._UnavailableInput):
+            current_binding = None
+            backup = receipt.unavailable('unavailable')
+            observations['active_calls'] = dict(state='not_observed', reason='calls_unavailable', checked_at=checked)
+            observations['ownership'] = dict(state='not_observed', reason='ownership_unavailable', checked_at=checked)
+    except DataOwnerMismatch:
+        raise
     except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError, sqlite3.Error, subprocess.SubprocessError,
-            report._ChangedInput, report._OversizedInput, report._UnavailableInput):
+            report._ChangedInput, report._OversizedInput, report._UnavailableInput) as error:
         current_binding = None
         backup = receipt.unavailable('unavailable')
+        if isinstance(error, report._OversizedInput):
+            observations['config_agents'] = report._unchecked('input_too_large')
+        elif isinstance(error, report._ChangedInput):
+            observations['config_agents'] = report._unchecked('input_changed')
+        elif configuration_engine_dependent:
+            observations['config_agents'] = report._observation('config_inputs_unavailable',checked)
         # Never preserve a previous call/ownership result outside its bracket.
         observations['active_calls'] = dict(state='not_observed', reason='calls_unavailable', checked_at=checked)
         observations['ownership'] = dict(state='not_observed', reason='ownership_unavailable', checked_at=checked)
     finally:
+        # These witnesses must close even when calls, receipts or discovery fail.
+        configuration_bracket_failed = False
+        final_bracket_failed = False
+        try:
+            if sources is not None:
+                try:
+                    sources.check()
+                except (OSError, ValueError):
+                    raise report._ChangedInput from None
+            if family is not None:
+                report._check_family(database, family, handles)
+        except report._OversizedInput:
+            observations['config_agents'] = report._unchecked('input_too_large')
+            configuration_bracket_failed = final_bracket_failed = True
+        except (report._ChangedInput, OSError):
+            observations['config_agents'] = report._unchecked('input_changed')
+            configuration_bracket_failed = final_bracket_failed = True
+        except (report._UnavailableInput, ValueError, TypeError, KeyError, sqlite3.Error):
+            observations['config_agents'] = report._observation('config_inputs_unavailable',checked)
+            configuration_bracket_failed = final_bracket_failed = True
+        if runtime is not None:
+            try:
+                runtime_changed = runtime != snapshot(root)
+                require(not runtime_changed)
+            except (OSError, ValueError, TypeError, KeyError, UnicodeError, RecursionError, subprocess.SubprocessError):
+                if configuration_engine_dependent and not configuration_bracket_failed:
+                    observations['config_agents'] = (report._unchecked('input_changed') if runtime_changed else
+                        report._observation('config_inputs_unavailable',checked))
+                final_bracket_failed = True
+            try:
+                current_source = git(root, 'rev-parse', 'HEAD', maximum=64).decode('ascii').strip()
+                if source != current_source:
+                    observations['config_agents'] = report._unchecked('input_changed')
+                    final_bracket_failed = True
+            except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+                if (configuration_engine_dependent and not configuration_bracket_failed
+                        and observations['config_agents']['reason'] not in ('input_changed','input_too_large')):
+                    observations['config_agents'] = report._observation('config_inputs_unavailable',checked)
+                final_bracket_failed = True
+        if final_bracket_failed:
+            current_binding = None
+            backup = receipt.unavailable('unavailable')
+            observations['active_calls'] = dict(state='not_observed', reason='calls_unavailable', checked_at=checked)
+            observations['ownership'] = dict(state='not_observed', reason='ownership_unavailable', checked_at=checked)
+        for fd in handles:
+            os.close(fd)
         if sources is not None:
             sources.close()
     raw = None
+    target_version = None
     try:
-        if target_commit and tree_version(root, target_commit).startswith('8.'):
+        target_version = tree_version(root, target_commit) if target_commit else None
+        if target_version and target_version.startswith('8.'):
             tags = git(root, 'tag', '--list', 'v8.*').decode('ascii').splitlines()
             if any(re.fullmatch(r'v8\.[0-9]+\.[0-9]+(?:-(?:alpha|beta|rc)[0-9.-]*)?', tag) for tag in tags):
                 raw = read_tree(root, target_commit, readiness.EVIDENCE_PATH, readiness.MAX_BYTES)
@@ -584,7 +715,8 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
         compose_version = command(['docker','compose','version','--short'], maximum=64).decode('ascii').strip().lstrip('v')
     except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
         pass
-    target_readiness = (readiness.parse_readiness(raw, target_commit=target_commit, source_version=source_version,
+    target_readiness = (readiness.parse_readiness(raw, target_commit=target_commit, target_version=target_version,
+        source_version=source_version,
         cli_version=cli_version, docker_version=runtime['docker_version'] if runtime else None, compose_version=compose_version)
         if target_commit else dict(state='unknown', reason='target_readiness_unavailable', evidence_sha256=None))
     if current_binding is not None:
@@ -599,29 +731,35 @@ def collect(root, *, target_ref, target_commit, cli_version, selection, tool_ide
     can_record = bool(current_binding and can_admit(observations, target_readiness['state']))
     public = report.build_report_v2(observations, checked_at=checked, generation=generation, target=target,
         backup=public_backup, record=public_record, can_record=can_record,
-        target_note_ids=target_readiness.get('note_ids',[]))
+        target_note_ids=report.migration_note_ids(target_readiness))
     return dict(report=public, binding=current_binding, observations=observations, backup=backup,
                 readiness=target_readiness, readiness_raw=raw, source_version=source_version)
 
 
-def state_directory(root, relative, owner_uid, *, create=False):
+def state_directory(root, relative, owner_uid, *, create=False, leaf_mode=0o755, leaf_gid=None):
     """Open/validate existing spool paths; only newly created dirs get ownership."""
     current = Path(root)
-    for part in Path(relative).parts:
+    parts = Path(relative).parts
+    for index, part in enumerate(parts):
         current = current/part
         created = False
         if create:
             try:
-                current.mkdir(mode=0o755)
+                current.mkdir(mode=leaf_mode if index == len(parts)-1 else 0o755)
                 created = True
             except FileExistsError:
                 pass
         info = current.lstat()
         require(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o002)
-        if created and os.geteuid() == 0 and info.st_uid != owner_uid:
-            os.chown(current, owner_uid, -1, follow_symlinks=False)
+        private_leaf = index == len(parts)-1 and leaf_gid is not None
+        if created and os.geteuid() == 0 and (private_leaf or info.st_uid != owner_uid):
+            os.chown(current, owner_uid, leaf_gid if private_leaf else -1, follow_symlinks=False)
             info = current.lstat()
-        require(info.st_uid in (owner_uid, 0))
+        if private_leaf:
+            require(info.st_uid == owner_uid and info.st_gid == leaf_gid,
+                    'Check data/upgrade-prep ownership. Its user and group must match data/.')
+        else:
+            require(info.st_uid in (owner_uid, 0))
     return current
 
 
@@ -696,8 +834,12 @@ def control(root, owner_uid):
           os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o644))
     try:
         info = os.fstat(fd)
+        data = (Path(root)/'data').lstat()
+        # Admin creates control.lock outside setgid data/ with its own group.
+        group_ok = info.st_gid in (0, data.st_gid) or (
+            info.st_uid == info.st_gid == owner_uid == 1000 and installer_data(data))
         require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid in (0,owner_uid)
-                and not info.st_mode & 0o002 and info.st_gid in (0,(Path(root)/'data').stat().st_gid)
+                and not info.st_mode & 0o002 and group_ok
                 and receipt.identity(path.lstat()) == receipt.identity(info))
         deadline = time.monotonic()+5
         while True:
@@ -723,6 +865,8 @@ def private_backup(context):
 def admit(root, *, target_ref, target_commit, cli_version, selection, tool_identity,
           own_backup=False, skip_prepare=False):
     """Create fresh CLI authority under control, then acquire Go's update lease."""
+    require(readiness._version(tree_version(root, target_commit))[0] == 8,
+            "This updater does not support the selected future major release.")
     source = git(root, 'rev-parse', 'HEAD', maximum=64).decode('ascii').strip()
     require_source(tree_version(root, source))
     data = (Path(root)/'data').lstat()
@@ -751,7 +895,8 @@ def admit(root, *, target_ref, target_commit, cli_version, selection, tool_ident
         value = record.make_record(request, context['binding'], {name:{key:entry[key] for key in
             ('state','reason','checked_at')} for name,entry in context['observations'].items()},
             private_backup(context),now=context['report']['checked_at'])
-        prep = state_directory(root, 'data/upgrade-prep', owner_uid, create=True)
+        prep = state_directory(root, 'data/upgrade-prep', owner_uid, create=True,
+                               leaf_mode=0o700, leaf_gid=data.st_gid)
         record.write_record(prep, value, owner_uid=owner_uid, now=context['report']['checked_at'])
         ident = secrets.token_hex(16)
         job = dict(job_id=ident,status='starting',started_at=stamp(),finished_at=None,exit_code=None,
@@ -804,6 +949,8 @@ def runner(root, *, target_ref, target_commit, cli_version, selection, tool_iden
     file description, hand the update lease to Go, then recheck pre-hop binding.
     Go performs its existing fresh active-call checks through Docker transport.
     """
+    require(readiness._version(tree_version(root, target_commit))[0] == 8,
+            "This updater does not support the selected future major release.")
     data = (Path(root)/'data').lstat()
     require(stat.S_ISDIR(data.st_mode) and not data.st_mode & 0o002)
     owner_uid = data.st_uid
@@ -893,7 +1040,7 @@ def main():
     parser=argparse.ArgumentParser(add_help=False)
     parser.add_argument('--project',required=True)
     parser.add_argument('--operation',choices=('report','admit','finish','target','runner'),required=True)
-    parser.add_argument('--target-ref',default='v8.0.0')
+    parser.add_argument('--target-ref',default='v8.0.2')
     parser.add_argument('--target-sha',default='')
     parser.add_argument('--cli-version',required=True)
     parser.add_argument('--mode',choices=('stable','main','advanced'),default='advanced')
@@ -935,6 +1082,9 @@ def main():
             result=admit(root,target_ref=args.target_ref,target_commit=args.target_sha,cli_version=args.cli_version,
                 selection=selection,tool_identity=tool,own_backup=args.own_backup,skip_prepare=args.skip_prepare)
         else:
+            data = (root/'data').lstat()
+            state_directory(root, 'data/upgrade-prep', data.st_uid, create=True,
+                            leaf_mode=0o700, leaf_gid=data.st_gid)
             result=collect(root,target_ref=args.target_ref,target_commit=args.target_sha or None,
                            cli_version=args.cli_version,selection=selection,tool_identity=tool)['report']
         output=dict(schema_version=1,kind='result',ok=True,value=result)

@@ -338,6 +338,31 @@ def test_saved_wizard_credentials_stay_off_wire_and_survive_resuming_setup(insta
     assert client.post("/wizard/save", json=payload).status_code == 400
 
 
+def test_wizard_persona_only_seeds_new_agents_and_preserves_existing_sources(install):
+    client, root = install
+    base = root / "config/ai-agent.yaml"
+    document = yaml.safe_load(base.read_text())
+    document["providers"] = {"openai_realtime": {"type": "openai_realtime",
+                                                  "greeting": "Legacy provider", "instructions": "Legacy role"}}
+    base.write_text(yaml.safe_dump(document))
+    env = root / ".env"
+    env.write_text(env.read_text() + "GREETING=Legacy\nAI_ROLE=Legacy\n")
+    result = client.post("/wizard/save", json=setup(greeting="Welcome to the gallery", ai_role="gallery docent"))
+    assert result.status_code == 200
+    with AgentsStore() as store:
+        agent = store.get_by_slug("receptionist")
+        assert agent["greeting"] == "Welcome to the gallery"
+        assert "gallery docent" in agent["prompt"]
+    saved = onboarding.effective_config()
+    assert saved["providers"]["openai_realtime"]["greeting"] == "Legacy provider"
+    assert saved["providers"]["openai_realtime"]["instructions"] == "Legacy role"
+    assert "gallery" not in env.read_text()
+    assert "gallery" not in str(saved)
+    assert client.post("/wizard/save", json=setup(greeting="An unrelated revisit")).status_code == 200
+    with AgentsStore() as store:
+        assert store.get_by_slug("receptionist")["greeting"] == "Welcome to the gallery"
+
+
 @pytest.mark.parametrize("port", ["18088", "${PBX_PORT}"])
 def test_load_config_resolves_only_the_numeric_ari_port(install, port):
     client, root = install
@@ -365,3 +390,74 @@ def test_ari_port_cannot_expose_an_aliased_numeric_credential(install):
     (root / ".env").write_text("OPENAI_API_KEY=45123\nPBX_PORT=${OPENAI_API_KEY}\nASTERISK_ARI_PORT=${PBX_PORT}\n")
     result = client.get("/wizard/load-config")
     assert result.status_code == 422 and "45123" not in result.text
+
+
+@pytest.mark.parametrize("options, key, field, expected", [
+    ({}, "openai_realtime", "model", "gpt-realtime-2.1"),
+    ({"provider": "local_hybrid", "hybrid_llm_provider": "openai"},
+     "openai_llm", "chat_model", "gpt-6-luna"),
+])
+def test_wizard_openai_defaults_only_on_creation(install, options, key, field, expected):
+    from src.utils.provider_catalog import provider_models
+
+    role = ("openai_realtime", "realtime") if key == "openai_realtime" else ("openai", "llm")
+    assert expected in {
+        row["id"] for row in provider_models(*role)
+        if row.get("status") not in {"retired", "deprecated", "legacy"}
+    }
+    client, root = install
+    path = root / "config/ai-agent.local.yaml"
+    for model in (expected, "operator-choice"):
+        response = client.post("/wizard/save", json=setup(**options))
+        assert response.status_code == 200, response.text
+        local = yaml.safe_load(path.read_text())
+        assert local["providers"][key][field] == model
+        local["providers"][key][field] = "operator-choice"
+        path.write_text(yaml.safe_dump(local))
+
+
+def test_google_live_4_wizard_requires_opt_in_and_preserves_saved_model(install, monkeypatch):
+    from src.config import GoogleProviderConfig
+    from src.utils.provider_catalog import provider_default
+
+    client, root = install
+    default = provider_default("google_live", "llm_model")
+    assert wizard.GOOGLE_LIVE_DEFAULT_MODEL == default == "gemini-3.8-live"
+    monkeypatch.setattr(wizard, "_discover_google_live_model", AsyncMock(side_effect=["gemini-4-live", default]))
+    for expected in (default, "gemini-4-live"):
+        if expected != default:
+            path = root / "config/ai-agent.local.yaml"
+            local = yaml.safe_load(path.read_text())
+            local["providers"]["google_live"]["llm_model"] = expected
+            path.write_text(yaml.safe_dump(local))
+        result = client.post("/wizard/save", json=setup(provider="google_live", google_key="synthetic-key"))
+        assert result.status_code == 200, result.text
+        provider = onboarding.effective_config()["providers"]["google_live"]
+        assert provider["llm_model"] == expected
+        effective = GoogleProviderConfig.model_validate(provider)
+        assert not effective.use_vertex_ai
+        assert effective.response_modalities == "audio"
+        assert effective.thinking_level is None
+    assert "synthetic-key" not in (root / "config/ai-agent.local.yaml").read_text()
+
+
+@pytest.mark.parametrize("pinned,vertex", [(False, False), (True, False), (False, True)])
+def test_wizard_google_discovery_only_replaces_unpinned_developer_default(install, monkeypatch, pinned, vertex):
+    client, root = install
+    default = wizard.GOOGLE_LIVE_DEFAULT_MODEL
+    legacy = "gemini-2.5-flash-native-audio-latest"
+    base = root / "config/ai-agent.yaml"
+    local = root / "config/ai-agent.local.yaml"
+    data = yaml.safe_load(base.read_text())
+    data["providers"]["google_live"] = {"llm_model": default, "use_vertex_ai": vertex}
+    base.write_text(yaml.safe_dump(data))
+    if pinned:
+        local.write_text(yaml.safe_dump({"providers": {"google_live": {"llm_model": default}}}))
+    monkeypatch.setattr(wizard, "_discover_google_live_model", AsyncMock(return_value=legacy))
+    for _ in range(2):
+        response = client.post("/wizard/save", json=setup(provider="google_live", google_key="synthetic-key"))
+        assert response.status_code == 200, response.text
+        actual = onboarding.effective_config()["providers"]["google_live"]["llm_model"]
+        assert actual == (default if pinned or vertex else legacy)
+        if pinned:
+            assert yaml.safe_load(local.read_text())["providers"]["google_live"]["llm_model"] == default

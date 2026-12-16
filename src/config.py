@@ -647,7 +647,7 @@ class GoogleProviderConfig(CloudConnectionConfig, ProviderSettingsModel):
     vad_start_of_speech_sensitivity: Optional[str] = Field(default="START_SENSITIVITY_HIGH")
     vad_prefix_padding_ms: int = Field(default=20, ge=0)
     vad_silence_duration_ms: int = Field(default=500, ge=0)
-    # Gemini 3.8 Live: let its server-side VAD hear the caller during playback.
+    # Gemini 3.8 and 4 Live share the original server-side VAD switch.
     # Disable to restore the legacy silence-gated behavior without changing 2.5.
     full_duplex_barge_in_3_8: bool = Field(default=True)
     greeting_protection_sec: float = Field(default=1.0, ge=0.0)
@@ -714,6 +714,17 @@ class GoogleProviderConfig(CloudConnectionConfig, ProviderSettingsModel):
     playback_prefill_ms: int = Field(default=0, ge=0, le=3000)
     vertex_project: Optional[str] = None  # GCP project ID (GOOGLE_CLOUD_PROJECT)
     vertex_location: str = Field(default="us-central1")  # GCP region (GOOGLE_CLOUD_LOCATION)
+
+    @model_validator(mode="after")
+    def validate_google_live_mode(self):
+        # Validate at Admin save and engine load, before a call needs this provider.
+        if self.llm_model.strip().removeprefix("models/") == "gemini-4-live":
+            if self.use_vertex_ai:
+                raise ValueError("Gemini 4 Live is qualified only for the Developer API")
+            if self.thinking_level:
+                raise ValueError("Gemini 4 Live supports fast mode only in AVA. Omit thinking_level.")
+            self.response_modalities = "audio"
+        return self
 
 
 class GroqSTTProviderConfig(ProviderSettingsModel):
@@ -1054,6 +1065,12 @@ class MCPServerConfig(BaseModel):
     # line, so it can act on the reason (for example "ask the caller for their name first"). Off by default:
     # only for servers whose error text is written for the conversation, not raw exception output.
     share_error_text: bool = Field(default=False)
+    # Send the call's engine-known context (call id, caller ID, Agent, caller transcript) with each tools/call
+    # as MCP request metadata (params._meta["ava/call"]). Off by default: only for servers you trust with it.
+    send_call_context: bool = Field(default=False)
+    # Field of a successful tool result (dotted path, e.g. "speak") whose text a modular pipeline says to the caller
+    # word for word, skipping the LLM's follow-up turn. Off (None) by default; results without the field are unchanged.
+    speak_field: Optional[str] = None
 
 
 class MCPConfig(BaseModel):
@@ -1083,6 +1100,7 @@ class OpenAIRealtimeProviderConfig(CloudConnectionConfig, ProviderSettingsModel)
     #   gpt-realtime-2      — reasoning voice model with configurable effort
     #   gpt-realtime-mini   — cost-optimized
     model: str = Field(default=provider_default("openai_realtime", "model"))
+    allow_mini_fallback: bool = False
     voice: str = Field(default=provider_default("openai_realtime", "voice"))
     input_transcription_model: str = Field(default=provider_default("openai", "stt_model"))
     reasoning_effort: Optional[Literal["minimal", "low", "medium", "high", "xhigh"]] = None
@@ -1498,7 +1516,36 @@ def _normalize_pipelines(config_data: Dict[str, Any]) -> None:
     config_data.setdefault("active_pipeline", next(iter(normalized.keys())))
 
 
+class OperatorAssistantAgentBudget(BaseModel):
+    """Per-investigation ceilings across turns; per-turn limits stay fixed in Core."""
+    model_config = ConfigDict(extra="forbid")
+    rounds: int = Field(default=40, ge=1, le=1000)
+    tool_calls: int = Field(default=120, ge=1, le=10000)
+    prompt_tokens: int = Field(default=400000, ge=1000, le=100_000_000)
+    model_wall_s: int = Field(default=1800, ge=30, le=86400)
+    cost_cap: Optional[float] = Field(default=None, ge=0)
+    # An investigation idle this long closes; the next message opens a new one.
+    idle_close_minutes: int = Field(default=30, ge=1, le=1440)
+
+
+class OperatorAssistantAgentConfig(BaseModel):
+    """The optional assistant container; off until installed and enabled."""
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = Field(default=False, strict=True)
+    budget: OperatorAssistantAgentBudget = Field(default_factory=OperatorAssistantAgentBudget)
+
+
+class OperatorAssistantConfig(BaseModel):
+    enabled: bool = Field(default=False, strict=True)
+    provider: Optional[str] = Field(default=None, max_length=96)
+    model: Optional[str] = Field(default=None, max_length=256, pattern=r"^[A-Za-z0-9][A-Za-z0-9_./:@+-]{0,255}$")
+    agent: OperatorAssistantAgentConfig = Field(default_factory=OperatorAssistantAgentConfig)
+
+
 class AppConfig(BaseModel):
+    operator_assistant: OperatorAssistantConfig = Field(default_factory=OperatorAssistantConfig)
+    _declared_persona_keys: frozenset = PrivateAttr(default_factory=frozenset)
+    _dynamic_persona_keys: frozenset = PrivateAttr(default_factory=frozenset)
     _legacy_contexts_for_hash: Optional[Dict[str, Any]] = PrivateAttr(default=None)
 
     # Config schema marker used by migration tooling and release docs.
@@ -1560,6 +1607,15 @@ class AppConfig(BaseModel):
     provider_failure_redirect_context: Optional[str] = None
     provider_failure_redirect_extension: str = Field(default="s", min_length=1)
     provider_failure_redirect_priority: int = Field(default=1, ge=1)
+
+    @property
+    def deprecated_settings(self) -> tuple:
+        # Field provenance is already tracked by Pydantic and is independent
+        # of effective model equality. Only inspect the relevant sections.
+        specified = self.model_dump(exclude_unset=True, include={
+            "farewell_hangup_delay_sec", "vad", "providers", "pipelines",
+        })
+        return _deprecated_settings(specified)
 
     # Ensure tests that construct AppConfig(**dict) directly still get normalized pipelines
     # similar to load_config(), which calls _normalize_pipelines().
@@ -1903,6 +1959,32 @@ def _validate_grok_session_settings(providers: Any) -> None:
             logger.warning("Unrecognized Grok configuration keys", provider=name, keys=sorted(map(str, unknown)))
 
 
+def _deprecated_settings(raw: Dict[str, Any]) -> tuple:
+    """Describe retired settings present in the explicitly configured field projection."""
+    delay = "farewell_hangup_delay_sec"
+    drain = "Farewell playback drains automatically before hangup."
+    telnyx = "Use telnyx_llm for the Telnyx pipeline adapter."
+    settings = {}
+    if delay in raw:
+        settings[delay] = drain
+    vad = raw.get("vad")
+    if isinstance(vad, dict) and "use_provider_vad" in vad:
+        settings["vad.use_provider_vad"] = "Set vad.vad_mode to provider, local or auto."
+    providers = raw.get("providers")
+    if isinstance(providers, dict):
+        if "telenyx_llm" in providers:
+            settings["providers.telenyx_llm"] = telnyx
+        for name, block in providers.items():
+            if isinstance(block, dict) and delay in block:
+                settings[f"providers.{name}.{delay}"] = drain
+    pipelines = raw.get("pipelines")
+    if isinstance(pipelines, dict):
+        for name, block in pipelines.items():
+            if isinstance(block, dict) and block.get("llm") == "telenyx_llm":
+                settings[f"pipelines.{name}.llm"] = telnyx
+    return tuple(sorted(settings.items()))
+
+
 def load_config(path: str = "config/ai-agent.yaml") -> AppConfig:
     """
     Load and validate configuration from YAML file.
@@ -1926,8 +2008,10 @@ def load_config(path: str = "config/ai-agent.yaml") -> AppConfig:
     path = resolve_config_path(path)
     from src.core.legacy_agent_migration import merged_raw_legacy_contexts
 
+    from src.config.persona_sources import persona_sources
+    raw_layers = []
     raw_legacy_contexts = merged_raw_legacy_contexts(
-        path, os.path.join(os.path.dirname(path), "contexts")
+        path, os.path.join(os.path.dirname(path), "contexts"), raw_layers=raw_layers
     )
     config_data = load_yaml_with_local_override(path)
     if isinstance(config_data, dict):
@@ -1990,6 +2074,7 @@ def load_config(path: str = "config/ai-agent.yaml") -> AppConfig:
     config = AppConfig(**config_data)
     # Preserve established AppConfig diagnostics (notably audio reset links)
     # before checking model-dependent provider settings.
+    config._declared_persona_keys, config._dynamic_persona_keys = persona_sources(raw_layers)
     config._legacy_contexts_for_hash = raw_legacy_contexts
     return config
 
@@ -2117,9 +2202,9 @@ def validate_production_config(config: AppConfig) -> tuple[list[str], list[str]]
                 )
         
         # Provider API keys validation (non-blocking for local-only setups)
-        has_openai = bool(os.getenv('OPENAI_API_KEY'))
-        has_deepgram = bool(os.getenv('DEEPGRAM_API_KEY'))
-        has_google = bool(os.getenv('GOOGLE_API_KEY'))
+        has_provider_key = any(os.getenv(name) for name in (
+            'OPENAI_API_KEY', 'DEEPGRAM_API_KEY', 'GOOGLE_API_KEY', 'GNANI_API_KEY',
+        ))
         providers_in_use = set()
         try:
             for entry in (getattr(config, 'pipelines', {}) or {}).values():
@@ -2136,7 +2221,7 @@ def validate_production_config(config: AppConfig) -> tuple[list[str], list[str]]
         except Exception:
             pass
 
-        if providers_in_use and not (has_openai or has_deepgram or has_google):
+        if providers_in_use and not has_provider_key:
             warnings.append(
                 "No provider API keys configured; pipelines referencing non-local providers will fall back to placeholders or fail."
             )
@@ -2295,7 +2380,7 @@ def validate_production_config(config: AppConfig) -> tuple[list[str], list[str]]
 
             # default_provider-specific key hints (warnings only)
             default_provider = getattr(config, "default_provider", None)
-            if default_provider == "google_live" and not has_google:
+            if default_provider == "google_live" and not os.getenv("GOOGLE_API_KEY"):
                 warnings.append(
                     "default_provider='google_live' but GOOGLE_API_KEY is not set; "
                     "Google Live provider will fail to connect"

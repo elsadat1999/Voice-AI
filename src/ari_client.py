@@ -5,7 +5,9 @@ Focuses on robust connection and logging to debug startup issues.
 
 import asyncio
 import contextlib
+import contextvars
 import json
+import logging
 import os
 import re
 import time
@@ -30,6 +32,20 @@ from .logging_config import get_logger
 
 logger = get_logger(__name__)
 
+# A DELETE issued while reacting to this channel's own Stasis exit/destruction
+# is cleanup. Its acknowledgement is not independent evidence of an AVA action.
+_reacting_to_exit = contextvars.ContextVar("ari_cleanup_channel", default=None)
+
+
+@contextlib.contextmanager
+def reacting_to_channel_exit(channel_id: str):
+    token = _reacting_to_exit.set(channel_id)
+    try:
+        yield
+    finally:
+        _reacting_to_exit.reset(token)
+
+
 _UNSAFE_DIALPLAN_TARGET_RE = re.compile(r"[,()\x00-\x1f\x7f]")
 
 
@@ -46,6 +62,15 @@ WEBSOCKET_MEDIA_REQUIRED_MODULES = frozenset(
     }
 )
 _TIMING_MODULE_PREFIX = "res_timing_"
+
+
+@dataclass(frozen=True)
+class ARICommandResponse:
+    """HTTP receipt whose status/reason never come from the decoded payload."""
+
+    http_status: Optional[int]
+    payload: Any = None
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -415,6 +440,9 @@ class ARIClient:
             http_url=self.http_url,
         )
         self._connected = False
+        observation = getattr(self, "pbx_observation", None)
+        if observation is not None:
+            observation.disconnected()
         try:
             # Configure SSL context for HTTPS/WSS
             ssl_context = None
@@ -457,6 +485,9 @@ class ARIClient:
 
             self.websocket = await websockets.connect(
                 self.ws_url,
+                # websockets debug frame dumps include raw DTMF digits. Keep ARI
+                # transport diagnostics above frame level even during root DEBUG.
+                logger=logging.Logger("ava.ari.transport", level=logging.INFO),
                 ssl=ssl_context,
                 ping_interval=self.ws_ping_interval_sec,
                 ping_timeout=self.ws_ping_timeout_sec,
@@ -465,6 +496,9 @@ class ARIClient:
             self._connected = True
             self._reconnect_attempt = 0  # Reset on successful connect
             self._connection_generation += 1
+            observation = getattr(self, "pbx_observation", None)
+            if observation is not None:
+                observation.connected(self._connection_generation)
             self._set_module_inventory_unavailable(
                 "ARI module inventory refresh pending after connection"
             )
@@ -483,6 +517,9 @@ class ARIClient:
             )
         except Exception as e:
             self._connected = False
+            observation = getattr(self, "pbx_observation", None)
+            if observation is not None:
+                observation.disconnected()
             self._set_module_inventory_unavailable(
                 f"ARI connection unavailable: {type(e).__name__}"
             )
@@ -516,6 +553,9 @@ class ARIClient:
         """Clear ARI connection state and sleep before reconnecting."""
         self._connected = False
         self.running = False
+        observation = getattr(self, "pbx_observation", None)
+        if observation is not None:
+            observation.disconnected()
         self._set_module_inventory_unavailable("ARI connection is disconnected")
 
         websocket = self.websocket
@@ -578,11 +618,43 @@ class ARIClient:
             logger.info("Starting ARI event listener.")
             try:
                 # Note: PlaybackFinished is registered by Engine.start(). Avoid duplicate registration here.
+                receipt_generation = self._connection_generation
+                greeting_stream = object()
+                greeting_warning_emitted = False
                 async for message in self.websocket:
                     try:
                         event_data = json.loads(message)
                         event_type = event_data.get("type")
+                        observation = getattr(self, "pbx_observation", None)
+                        if observation is not None:
+                            observation.receive(event_data, receipt_generation)
                         
+                        if event_type in ("PlaybackStarted", "PlaybackFinished", "ChannelHangupRequest",
+                                          "ChannelDestroyed", "StasisStart"):
+                            greeting_record_id = None
+                            try:
+                                store = getattr(getattr(self, "engine", None), "session_store", None)
+                                if store is not None:
+                                    greeting_record_id = await store.observe_greeting_release(event_data, greeting_stream)
+                            except Exception as exc:
+                                greeting_stream = object()
+                                if not greeting_warning_emitted:
+                                    greeting_warning_emitted = True
+                                    logger.warning("Asterisk greeting playback could not be verified. "
+                                                   "Affected call cards may omit the greeting detail.")
+                                    # Exception messages, source lines and frame locals can contain call content.
+                                    frame = exc.__traceback__
+                                    while frame.tb_next is not None:
+                                        frame = frame.tb_next
+                                    module = frame.tb_frame.f_globals.get("__name__", "unknown")
+                                    logger.debug(
+                                        "Greeting release observation failed",
+                                        event_type=event_type, error_type=type(exc).__name__,
+                                        location=f"{module}:{frame.tb_frame.f_code.co_name}", line=frame.tb_lineno,
+                                    )
+                            if event_type == "ChannelDestroyed":
+                                event_data["_ava_greeting_record_id"] = greeting_record_id
+
                         # Handle audio frames from ExternalMedia connections
                         if event_type == "ChannelAudioFrame":
                             channel = event_data.get('channel', {})
@@ -590,12 +662,23 @@ class ARIClient:
                             logger.debug("ChannelAudioFrame received", channel_id=channel_id)
                             asyncio.create_task(self._on_audio_frame(channel, event_data))
                         
+                        # Capture ordering on receipt. A ready media cleanup may run before
+                        # an event handler scheduled below. The lookup is in-memory only.
+                        if event_type in ("ChannelHangupRequest", "ChannelDestroyed"):
+                            channel = event_data.get("channel")
+                            if isinstance(channel, dict) and channel.get("id"):
+                                await self._note_hangup_signal(channel["id"], "ari_release")
+
                         # Handle other events
                         if event_type and event_type in self.event_handlers:
                             for handler in self.event_handlers[event_type]:
                                 # Call the handler with just the event data
                                 asyncio.create_task(handler(event_data))
                     except json.JSONDecodeError as exc:
+                        observation = getattr(self, "pbx_observation", None)
+                        if observation is not None:
+                            observation.gap()
+                        greeting_stream = object()
                         logger.warning("Failed to decode ARI event JSON", error_type=type(exc).__name__)
 
                 # A clean iterator end is still a disconnect. Without this branch the outer
@@ -632,6 +715,9 @@ class ARIClient:
         self._should_reconnect = False  # Stop the reconnect supervisor
         self._connected = False
         self.running = False
+        observation = getattr(self, "pbx_observation", None)
+        if observation is not None:
+            observation.disconnected()
         self._set_module_inventory_unavailable("ARI connection was explicitly disconnected")
         if self.websocket:
             with contextlib.suppress(Exception):
@@ -683,24 +769,50 @@ class ARIClient:
         data: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
         tolerate_statuses: Optional[List[int]] = None,
+        private: bool = False,
         allow_redirects: bool = True,
-    ) -> Dict[str, Any]:
+        response_status_only: bool = False,
+        response_envelope: bool = False,
+    ) -> Dict[str, Any] | ARICommandResponse:
         """Send a command to the ARI HTTP endpoint.
 
         tolerate_statuses: Optional list of HTTP status codes that should not be logged as errors
         (useful for idempotent cleanup cases like 404 on DELETE of already-gone resources).
+        response_envelope: Opt in to trusted HTTP metadata separate from decoded
+        JSON. Transport failures have no HTTP status in that receipt.
         """
         url = f"{self.http_url}/{resource}"
-        
+
+        def error_result(status, reason):
+            if response_envelope:
+                return ARICommandResponse(status, reason=reason)
+            return {"status": status, "reason": reason}
+
         try:
             options = {"json": data, "params": params}
             if not allow_redirects:
                 options["allow_redirects"] = False
             async with self.http_session.request(method, url, **options) as response:
                 if 300 <= response.status < 400:
-                    return {"status": response.status, "reason": await response.text()}
+                    if response_envelope:
+                        # Variable reconciliation treats redirects as unknown;
+                        # their bodies cannot prove a value or channel loss.
+                        return ARICommandResponse(response.status)
+                    return error_result(response.status, "Private ARI operation failed" if private else await response.text())
                 if response.status >= 400:
-                    reason = await response.text()
+                    # A failed body read must not hide the HTTP status: a 4xx
+                    # is still an explicit rejection that callers fail closed on.
+                    try:
+                        reason = await response.text()
+                    except (aiohttp.ClientError, UnicodeDecodeError, LookupError, asyncio.TimeoutError):
+                        reason = "<failed to read response body>"
+                    if private:
+                        # Asterisk may echo submitted call variables in errors.
+                        # Private one-shot payloads never enter logs or receipts.
+                        reason = "Private ARI operation failed"
+                    # Keep raw error text only in the typed receipt for
+                    # channel/variable classification, never in read-back logs.
+                    log_reason = "<response body omitted>" if response_envelope else reason
                     # Common benign case: reading a missing channel variable.
                     # Asterisk returns 404 with: {"message":"Provided variable was not found"}
                     # This is expected when probing optional vars (e.g., AI_CONTEXT/AAVA_*). Treat as debug.
@@ -716,35 +828,57 @@ class ARIClient:
                             method=method,
                             url=url,
                             status=response.status,
-                            reason=reason,
+                            reason=log_reason,
                         )
-                        return {"status": response.status, "reason": reason}
+                        return error_result(response.status, reason)
                     if tolerate_statuses and response.status in tolerate_statuses:
                         logger.debug(
                             "ARI command tolerated non-2xx",
                             method=method,
                             url=url,
                             status=response.status,
-                            reason=reason,
+                            reason=log_reason,
                         )
                     else:
-                        logger.error("ARI command failed", method=method, url=url, status=response.status, reason=reason)
+                        logger.error("ARI command failed", method=method, url=url, status=response.status, reason=log_reason)
                     # Return a dict regardless for callers to branch on status
-                    return {"status": response.status, "reason": reason}
+                    return error_result(response.status, reason)
+                if response_envelope:
+                    payload = None
+                    if response.status != 204:
+                        try:
+                            payload = await response.json()
+                        except (aiohttp.ClientError, UnicodeDecodeError, LookupError,
+                                json.JSONDecodeError, asyncio.TimeoutError):
+                            pass  # A malformed body cannot supply a value or HTTP status.
+                    return ARICommandResponse(response.status, payload=payload)
+                if response_status_only:
+                    # Safety-net writes are classified by the HTTP envelope,
+                    # never by JSON fields or decoding of a successful body.
+                    return {"status": response.status}
                 if response.status == 204: # No Content
                     return {"status": response.status}
                 return await response.json()
         except (aiohttp.ClientConnectorError, aiohttp.InvalidURL) as e:
-            logger.error("ARI HTTP connection or URL failed", exc_info=True)
-            result = {"status": 503, "reason": str(e)}
+            logger.error("ARI HTTP connection or URL failed", exc_info=not (private or response_envelope))
+            if response_envelope:
+                return ARICommandResponse(None)
+            result = {"status": 503, "reason": "Private ARI operation failed" if private else str(e)}
             # Redirect-enabled requests may have reached an earlier endpoint.
             # Only a single-hop failure proves that no POST was submitted.
             if not allow_redirects:
                 result["request_started"] = False
             return result
         except aiohttp.ClientError as e:
-            logger.error("ARI HTTP request failed", exc_info=True)
-            return {"status": 500, "reason": str(e)}
+            logger.error("ARI HTTP request failed", exc_info=not (private or response_envelope))
+            if response_envelope:
+                return ARICommandResponse(None)
+            return {"status": 500, "reason": "Private ARI operation failed" if private else str(e)}
+        except asyncio.TimeoutError:
+            if not response_envelope:
+                raise
+            logger.error("ARI HTTP variable read timed out")
+            return ARICommandResponse(None)
 
     async def originate_channel(
         self,
@@ -897,10 +1031,24 @@ class ARIClient:
             return False
         return None
 
-    async def answer_channel(self, channel_id: str):
-        """Answer a channel."""
+    async def answer_channel(self, channel_id: str) -> bool:
+        """Answer a channel and report whether ARI confirmed the command."""
         logger.info("Answering channel", channel_id=channel_id)
-        await self.send_command("POST", f"channels/{channel_id}/answer")
+        response = await self.send_command("POST", f"channels/{channel_id}/answer")
+        status = response.get("status") if isinstance(response, dict) else None
+        return type(status) is int and 200 <= status < 300
+
+    async def _note_hangup_signal(self, channel_id, signal):
+        """Return the owning session when AVA issued the first release signal."""
+        engine = getattr(self, "engine", None)
+        if engine is not None:
+            try:
+                owner = await engine.session_store.get_by_channel_id(channel_id)
+                if owner and owner.caller_channel_id == channel_id and owner.stage_events.note_hangup_signal(signal):
+                    return owner
+            except Exception:
+                logger.debug("Call ownership unavailable for hangup observation")
+        return None
 
     async def hangup_channel(self, channel_id: str) -> bool:
         """Hang up a channel and report whether ARI accepted the request."""
@@ -908,6 +1056,10 @@ class ARIClient:
         # A 404 here is the normal post-StasisEnd race: caller disconnected first,
         # Asterisk destroyed the channel, and our cleanup hangup arrives a beat later.
         # Not a failure — log neutrally so it doesn't read as an error in RCAs.
+        owner = None
+        if _reacting_to_exit.get() != channel_id:
+            # Its ARI echo can be received before the HTTP acknowledgement.
+            owner = await self._note_hangup_signal(channel_id, "ava_delete")
         response = await self.send_command("DELETE", f"channels/{channel_id}", tolerate_statuses=[404])
         if response and response.get("status") == 404:
             logger.debug(
@@ -918,6 +1070,13 @@ class ARIClient:
         if not isinstance(response, dict):
             return False
         status = response.get("status")
+        if isinstance(status, int) and 200 <= status < 300:
+            if owner is not None:
+                try:
+                    owner.stage_events.hangup(side="ava", cause=None, source="engine")
+                    self.engine._flush_late_stage_hangup(owner)
+                except Exception:
+                    logger.debug("Accepted hangup observation unavailable")
         return status is None or int(status) < 400
 
     async def execute_application(self, channel_id: str, app_name: str, app_data: str) -> bool:
@@ -1025,13 +1184,84 @@ class ARIClient:
             logger.error("Failed to set channel variable", channel_id=channel_id, variable=variable, exc_info=True)
             return False
 
+    async def get_channel_var_response(
+        self, channel_id: str, variable: str,
+    ) -> ARICommandResponse:
+        """Read a variable with trusted HTTP metadata separate from its JSON."""
+        response = await self.send_command(
+            "GET", f"channels/{channel_id}/variable",
+            params={"variable": variable}, tolerate_statuses=[404],
+            allow_redirects=False, response_envelope=True,
+        )
+        return response if isinstance(response, ARICommandResponse) else ARICommandResponse(None)
 
-    async def create_bridge(self, bridge_type: str = "mixing") -> Optional[str]:
+    async def set_channel_var_result(
+        self,
+        channel_id: str,
+        variable: str,
+        value: str = "",
+    ) -> Tuple[Optional[bool], Optional[int]]:
+        """Return the tri-state outcome and HTTP status of setting a channel variable.
+
+        - ``(True, status)``: confirmed 2xx or empty-dict response.
+        - ``(False, status)``: explicit rejection (``request_started is False`` or
+          ``400 <= status < 500``, including ``404`` when the channel disappeared).
+        - ``(None, status)``: indeterminate result (``5xx``, ``3xx``, non-dict or
+          malformed response, or raised transport exception where Asterisk may
+          have applied the write before the response was lost).
+        """
+        try:
+            resp = await self.send_command(
+                "POST",
+                f"channels/{channel_id}/variable",
+                data={"variable": variable, "value": value},
+                allow_redirects=False,
+                response_status_only=True,
+                private=True,
+            )
+        except Exception:
+            logger.error(
+                "Failed to set channel variable",
+                channel_id=channel_id,
+                variable=variable,
+                exc_info=False,
+            )
+            return (None, None)
+
+        if not isinstance(resp, dict):
+            return (None, None)
+
+        raw_status = resp.get("status")
+        status_code: Optional[int] = None
+        if raw_status is not None and not isinstance(raw_status, bool):
+            try:
+                status_code = int(raw_status)
+            except (TypeError, ValueError):
+                status_code = None
+
+        if resp.get("request_started") is False:
+            return (False, status_code)
+
+        if raw_status is None:
+            if not resp:
+                return (True, None)
+            return (None, None)
+
+        if status_code is None:
+            return (None, None)
+        if 200 <= status_code < 300:
+            return (True, status_code)
+        if 400 <= status_code < 500:
+            return (False, status_code)
+        return (None, status_code)
+
+
+    async def create_bridge(self, bridge_type: str = "mixing", *, bridge_id: Optional[str] = None) -> Optional[str]:
         """Create a new bridge for channel mixing."""
         try:
             response = await self.send_command(
                 "POST",
-                "bridges",
+                f"bridges/{bridge_id}" if bridge_id else "bridges",
                 data={
                     "type": bridge_type,
                     "name": f"bridge_{uuid.uuid4().hex[:8]}"
@@ -1272,6 +1502,9 @@ class ARIClient:
     async def _on_audio_frame(self, channel, event):
         """Handles incoming raw audio frames from the snoop channel."""
         try:
+            gate = getattr(getattr(self, "engine", None), "phone_gate", None)
+            if channel.get("id") and gate is not None and await gate.store.phone(channel["id"]) is not None:
+                return  # Reserved audio uses only the granted call's selected media transport.
             logger.debug("Processing audio frame", channel_id=channel.get('id'), event_keys=list(event.keys()))
             # Get the audio frame data
             frame_data = event.get("frame", {})
@@ -1498,6 +1731,7 @@ class ARIClient:
         connection_type: Optional[str] = None,
         transport_data: Optional[str] = None,
         channel_id: Optional[str] = None,
+        variables: Optional[Dict[str, str]] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Create an External Media channel for RTP communication.
@@ -1534,6 +1768,8 @@ class ARIClient:
                 payload["transport_data"] = transport_data
             if channel_id:
                 payload["channelId"] = channel_id
+            if variables:
+                payload["variables"] = variables
 
             response = await self.send_command(
                 "POST",

@@ -272,7 +272,7 @@ async def test_session_update_includes_xai_native_extra_tools(grok_config):
 async def test_response_text_delta_event_emits_transcript(provider):
     captured: list[tuple[str, bool]] = []
 
-    async def fake_emit(text, *, is_final):
+    async def fake_emit(text, *, is_final, response_id=None):
         captured.append((text, is_final))
 
     provider._emit_transcript = fake_emit
@@ -286,7 +286,7 @@ async def test_response_output_text_delta_still_handled(provider):
     """Defensive — if xAI later adds the OpenAI-style event, we still route it."""
     captured: list[tuple[str, bool]] = []
 
-    async def fake_emit(text, *, is_final):
+    async def fake_emit(text, *, is_final, response_id=None):
         captured.append((text, is_final))
 
     provider._emit_transcript = fake_emit
@@ -763,3 +763,78 @@ async def test_greeting_retry_rechecks_call_after_waiting_for_send_lock(provider
             assert provider._greeting_response_id != "answer"
     finally:
         await provider.stop_session()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry", [False, True])
+async def test_explicit_pickup_greeting_preserves_call_stage_audio_evidence(
+    provider, monkeypatch, retry
+):
+    """The locked pickup sender must retain the normal response's stage evidence."""
+    provider.websocket = _RecordingWebSocket()
+    provider._egress_pacer_enabled = False
+    provider.on_event = AsyncMock()
+    monkeypatch.setattr(provider, "_GREETING_QUIET_SECONDS", 0.001)
+    monkeypatch.setattr(provider, "_GREETING_RECOVERY_SECONDS", 0.1)
+    try:
+        await provider._send_explicit_greeting()
+        await provider._handle_event(
+            {"type": "response.created", "response": {"id": "first"}}
+        )
+        response_id = "first"
+        if retry:
+            await provider._handle_event(
+                {
+                    "type": "response.done",
+                    "response": {"id": "first", "status": "cancelled"},
+                }
+            )
+            await asyncio.wait_for(provider._greeting_retry_task, timeout=1)
+            assert len(_greeting_requests(provider.websocket)) == 2
+            await provider._handle_event(
+                {"type": "response.created", "response": {"id": "retry"}}
+            )
+            response_id = "retry"
+        await provider._handle_output_audio(
+            base64.b64encode(b"\xff" * 320).decode(), response_id=response_id
+        )
+        audio = [
+            call.args[0]
+            for call in provider.on_event.await_args_list
+            if call.args[0].get("type") == "AgentAudio"
+        ]
+        assert audio and all(
+            event.get("stage_purpose") == "greeting" for event in audio
+        )
+    finally:
+        await provider.stop_session()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_grok_hangup_instructions_follow_declared_tools(provider, enabled):
+    provider.websocket = _RecordingWebSocket()
+    provider.tool_adapter.get_tools_config = lambda _: (
+        [{"type": "function", "name": "hangup_call"}] if enabled else []
+    )
+    await provider._send_session_update()
+    instructions = provider.websocket.parsed_events()[0]["session"]["instructions"]
+    assert ("before speaking any goodbye" in instructions) is enabled
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("armed,started,expected", [(True, True, 0), (True, False, 1), (False, False, 1)])
+async def test_grok_only_suppresses_committed_farewell_duplicate(provider, armed, started, expected):
+    from src.core.models import CallSession
+    provider._tool_owner_session = CallSession(call_id=provider._call_id, caller_channel_id="caller")
+    provider._hangup_fallback_armed = armed
+    engine = SimpleNamespace(_terminal_hangup_started={provider._call_id} if started else set())
+    provider._ari_client = SimpleNamespace(engine=engine)
+    provider._handle_function_call = AsyncMock()
+    await provider._handle_event({
+        "type": "response.output_item.done", "response_id": "farewell",
+        "item": {"type": "function_call", "name": "hangup_call", "call_id": "tool-id"},
+    })
+    await asyncio.sleep(0)
+    assert provider._handle_function_call.await_count == expected
+    assert ("farewell" in provider._response_done_events) is bool(expected)

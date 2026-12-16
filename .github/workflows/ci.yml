@@ -13,7 +13,77 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: Classify changed paths
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.classify.outputs.code }}
+    steps:
+      # Compare the immutable tree being tested with its base. A shallow
+      # checkout includes both parents of the GitHub PR merge commit.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AFTER_SHA: ${{ github.sha }}
+          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          set -euo pipefail
+          code=true
+          paths="$RUNNER_TEMP/ava-changed-paths"
+          # New branches, multi-commit pushes outside the shallow history,
+          # stale merge parents and unknown events keep full validation.
+          if [[ "$FORCE_FULL" == false && "$BASE_SHA" =~ ^[0-9a-f]{40}$ &&
+                "$(git rev-parse HEAD)" == "$AFTER_SHA" ]] &&
+             { [[ "$EVENT_NAME" == push ]] ||
+               [[ "$EVENT_NAME" == pull_request && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ &&
+                  "$(git rev-parse HEAD^1)" == "$BASE_SHA" &&
+                  "$(git rev-parse HEAD^2)" == "$HEAD_SHA" ]]; } &&
+             git diff --no-renames --name-only -z "$BASE_SHA" "$AFTER_SHA" -- > "$paths" &&
+             [[ -s "$paths" ]]; then
+            # Both sides of renames matter. Keep the same small prose list in
+            # regression-hardening.yml. Product help and API docs are inputs.
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                CODE_OF_CONDUCT.md|CONTRIBUTING.md|GOVERNANCE.md|docs/COMMUNITY_TEST_MATRIX.md|docs/MILESTONE_HISTORY.md)
+                  code=false ;;
+                *) code=true; break ;;
+              esac
+            done < "$paths"
+          fi
+          echo "code=${code}" >> "$GITHUB_OUTPUT"
+          echo "::notice::Code changes present: ${code}"
+
+  docs-check:
+    name: Release documentation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Check current release documentation
+        run: |
+          python scripts/check_release_docs.py
+
   build:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -41,10 +111,6 @@ jobs:
       - name: Compile sources
         run: |
           python -m compileall -q .
-
-      - name: Check current release documentation
-        run: |
-          python scripts/check_release_docs.py
 
       - name: Set up Node for workflow helper tests
         uses: actions/setup-node@v7
@@ -83,18 +149,21 @@ jobs:
           go mod download
           git diff --exit-code -- go.mod go.sum
 
+      - name: Check embedded updater probes
+        run: pytest -q cli/internal/updatepreflight/probe_test.py cli/internal/updatepreflight/external_storage_test.py
+
       - name: Run tests with coverage
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/admin_ui/backend
         run: |
-          pytest -v \
+          pytest -v --durations=30 \
             -k "not integration and not test_deepgram_stt_adapter_transcribes and not test_resolve_stream_targets and not test_output_rate_drift_adjusts_active_rate and not test_session_requests_g711_when_target_mulaw" \
             --cov=src \
             --cov-report=term-missing \
             --cov-report=xml \
             --cov-report=html \
             --cov-report=json \
-            --cov-fail-under=26.0 \
+            --cov-fail-under=26.5 \
             --maxfail=10 \
             --tb=short
 
@@ -110,32 +179,7 @@ jobs:
 
       - name: Coverage summary
         if: always()
-        run: |
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          p = pathlib.Path("coverage.json")
-          if not p.exists():
-              sys.exit(0)
-          cov = json.loads(p.read_text())["totals"]["percent_covered"]
-          threshold = 26.0
-
-          msg = [
-              f"📊 **Test Coverage: {cov:.2f}%**",
-              f"✅ Threshold: {threshold}% (current baseline)",
-              "🎯 Next Target: 30%, Ultimate: 40%",
-              "✓ Coverage meets threshold" if cov >= threshold else "✗ Coverage below threshold",
-          ]
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write("\n".join(msg) + "\n")
-          else:
-              print("\n".join(msg))
-          PY
+        run: python scripts/ci_coverage_summary.py
 
   # ─────────────────────────────────────────────────────────────────────────────
   # Admin UI backend tests (admin_ui/backend/tests)
@@ -146,6 +190,8 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────────────
   admin-backend-tests:
     name: Admin UI backend tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -173,13 +219,13 @@ jobs:
       - name: Run Admin backend tests
         run: |
           cd admin_ui/backend
-          PYTHONPATH=. pytest tests ../../tests/test_admin_call_recordings.py -q
+          PYTHONPATH=. pytest tests ../../tests/test_admin_call_recordings.py -q --durations=30
 
-  # Frontend checks must gate pull requests. The extended regression workflow
-  # runs after pushes to main, which is too late to stop a broken
-  # Admin UI from merging.
+  # Keep frontend tests and the production build inside the required gate.
   admin-frontend-tests:
     name: Admin UI frontend checks
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -222,14 +268,19 @@ jobs:
     name: Check Docker Image Sizes
     # Drafts get the fast test/lint/compile suite on each push. Docker builds run
     # for non-draft PR activity, or earlier when a maintainer applies `full-ci`.
+    # Docs-only changes skip it.
+    needs: changes
     if: >-
-      github.event_name == 'push' ||
-      github.event_name == 'workflow_dispatch' ||
+      needs.changes.outputs.code == 'true' &&
       (
-        github.event_name == 'pull_request' &&
+        github.event_name == 'push' ||
+        github.event_name == 'workflow_dispatch' ||
         (
-          contains(github.event.pull_request.labels.*.name, 'full-ci') ||
-          github.event.pull_request.draft == false
+          github.event_name == 'pull_request' &&
+          (
+            contains(github.event.pull_request.labels.*.name, 'full-ci') ||
+            github.event.pull_request.draft == false
+          )
         )
       )
     runs-on: ubuntu-latest
@@ -238,6 +289,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          # Native identity qualification uses its pinned public 8.0 ancestor.
+          fetch-depth: 0
 
       - name: Provision image-job build space
         run: |
@@ -271,9 +324,10 @@ jobs:
 
       - name: Build packaged Admin for preparation qualification
         run: |
+          source_release="$(python3 scripts/build_prepare8_identity.py --print-source-release)"
           docker build -t admin-ui:prepare-test -f admin_ui/Dockerfile \
             --build-arg AAVA_BUILD_COMMIT="${{ github.sha }}" \
-            --build-arg AAVA_BUILD_VERSION=7.7.7 .
+            --build-arg AAVA_BUILD_VERSION="$source_release" .
 
       - name: Qualify installed preparation observations on native Docker
         run: |
@@ -289,8 +343,9 @@ jobs:
 
       - name: Build packaged updater for its job-result boundary
         run: |
+          source_release="$(python3 scripts/build_prepare8_identity.py --print-source-release)"
           docker build -t updater:prepare-test -f updater/Dockerfile \
-            --build-arg AAVA_SOURCE_SHA="${{ github.sha }}" --build-arg AAVA_CLI_VERSION=7.7.7 .
+            --build-arg AAVA_SOURCE_SHA="${{ github.sha }}" --build-arg AAVA_CLI_VERSION="$source_release" .
           docker image inspect updater:prepare-test --format '{{.Id}}'
 
       - name: Qualify root-private result using the actual updater runtime
@@ -300,14 +355,15 @@ jobs:
             -v "$GITHUB_WORKSPACE:/fixture:ro" --entrypoint python3 updater:prepare-test \
             /fixture/admin_ui/backend/tests/rigs/update_interruption_result.py
 
-      - name: Qualify target recovery bootstrap and Admin build identity
+      - name: Qualify unprepared 7.7.7 refusal and full 8-to-8 Admin identity
         run: |
+          echo 'Successful 7.7.7-to-8 upgrade qualification is box-only; this rig checks refusal and 8-to-8 identity.'
           sudo python3 tests/rigs/update_recover_identity.py \
             --source-repo "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/update-recover-identity.json"
 
       - name: Retain recovery build identity evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: update-recover-identity
           path: |
@@ -317,7 +373,7 @@ jobs:
 
       - name: Retain packaged preparation observation evidence
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: prepare8-packaged
           path: ${{ runner.temp }}/prepare8-packaged.json
@@ -390,6 +446,8 @@ jobs:
   # syscalls on Windows) surfaced only at tag time. Build-only, no artifacts.
   cli-cross-compile:
     name: CLI cross-compile (all release targets)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -428,6 +486,10 @@ jobs:
         working-directory: cli
         run: go test ./...
 
+      - name: Native CLI build
+        working-directory: cli
+        run: go build ./...
+
   # Branch protection requires this stable aggregate check instead of every
   # implementation job. Drafts may skip the Docker build; ready/full-ci PRs,
   # protected-branch pushes, and manual runs require it to pass.
@@ -435,6 +497,8 @@ jobs:
     name: PR gate
     if: always()
     needs:
+      - changes
+      - docs-check
       - build
       - admin-backend-tests
       - admin-frontend-tests
@@ -442,6 +506,9 @@ jobs:
       - cli-cross-compile
     runs-on: ubuntu-latest
     env:
+      CHANGES_RESULT: ${{ needs.changes.result }}
+      CODE_CHANGED: ${{ needs.changes.outputs.code }}
+      DOCS_RESULT: ${{ needs.docs-check.result }}
       BUILD_RESULT: ${{ needs.build.result }}
       BACKEND_RESULT: ${{ needs.admin-backend-tests.result }}
       FRONTEND_RESULT: ${{ needs.admin-frontend-tests.result }}
@@ -455,6 +522,25 @@ jobs:
           set -euo pipefail
 
           failed=0
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "::error::Path classification finished with ${CHANGES_RESULT}"
+            failed=1
+          fi
+          if [ "$DOCS_RESULT" != "success" ]; then
+            echo "::error::Release documentation check finished with ${DOCS_RESULT}"
+            failed=1
+          fi
+
+          # Docs-only changes skip the code jobs; the skip is accepted only
+          # when the classification itself succeeded and found no code change.
+          docs_only=false
+          if [ "$CODE_CHANGED" != "true" ] && [ "$CODE_CHANGED" != "false" ]; then
+            echo "::error::Missing or invalid change classification"
+            failed=1
+          elif [ "$CHANGES_RESULT" = "success" ] && [ "$CODE_CHANGED" = "false" ]; then
+            docs_only=true
+          fi
+
           for entry in \
             "Core tests=${BUILD_RESULT}" \
             "Admin backend=${BACKEND_RESULT}" \
@@ -462,13 +548,22 @@ jobs:
             "CLI=${CLI_RESULT}"; do
             name="${entry%%=*}"
             result="${entry#*=}"
-            if [ "$result" != "success" ]; then
-              echo "::error::${name} finished with ${result}"
-              failed=1
+            if [ "$result" = "success" ]; then
+              continue
             fi
+            if [ "$docs_only" = "true" ] && [ "$result" = "skipped" ]; then
+              continue
+            fi
+            echo "::error::${name} finished with ${result}"
+            failed=1
           done
 
-          if [ "$FINAL_VALIDATION_REQUIRED" = "true" ]; then
+          if [ "$docs_only" = "true" ]; then
+            if [ "$IMAGE_SIZE_RESULT" != "skipped" ] && [ "$IMAGE_SIZE_RESULT" != "success" ]; then
+              echo "::error::Docker image-size validation finished with ${IMAGE_SIZE_RESULT}"
+              failed=1
+            fi
+          elif [ "$FINAL_VALIDATION_REQUIRED" = "true" ]; then
             if [ "$IMAGE_SIZE_RESULT" != "success" ]; then
               echo "::error::Docker image-size validation is required but finished with ${IMAGE_SIZE_RESULT}"
               failed=1
@@ -483,6 +578,8 @@ jobs:
             echo ""
             echo "| Check | Result |"
             echo "| --- | --- |"
+            echo "| Code changes present | ${CODE_CHANGED} |"
+            echo "| Release documentation | ${DOCS_RESULT} |"
             echo "| Core tests | ${BUILD_RESULT} |"
             echo "| Admin backend | ${BACKEND_RESULT} |"
             echo "| Admin frontend | ${FRONTEND_RESULT} |"

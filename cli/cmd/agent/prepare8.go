@@ -217,7 +217,7 @@ func preparationAdapter(raw []byte) (map[string]any, error) {
 		return nil, err
 	}
 	if request.Kind == "process_presence" {
-		if len(request.Names) > 256 {
+		if len(request.Names) > 256 || len(request.Environment) > len(request.Names) {
 			return nil, errors.New("too many names")
 		}
 		result := map[string]any{}
@@ -225,14 +225,19 @@ func preparationAdapter(raw []byte) (map[string]any, error) {
 			if !preparationName.MatchString(name) || result[name] != nil {
 				return nil, errors.New("invalid name")
 			}
-			value, found := os.LookupEnv(name)
+			value, found := request.Environment[name]
 			state := "unset"
 			fact := map[string]any{}
-			if found {
+			if found && value != nil {
 				state = "empty"
-				if value != "" {
+				if *value != "" {
 					state = "nonempty"
-					fact["nonblank"] = strings.TrimSpace(value) != ""
+					fact["nonblank"] = prepare8.ScalarNonblank(*value)
+					fact["yaml_value"] = prepare8.YAMLValueClass(*value)
+					fact["yaml_quoted_safe"] = prepare8.YAMLQuotedSafe(*value)
+					if fact["yaml_value"] == "null" {
+						fact["yaml_null"] = true
+					}
 				}
 			}
 			fact["state"] = state
@@ -369,7 +374,25 @@ func prepareMajorUpdate(root, ref, commit string) (*preparationAdmission, error)
 	if major < 8 {
 		return nil, nil
 	}
+	if major > 8 {
+		return nil, errors.New("this updater does not support the selected future major release")
+	}
 	if updatePlan {
+		return nil, nil
+	}
+	// The 7.x census is a bridge into 8. Existing 8.x installations retain
+	// normal update safety; a future major still requires explicit admission.
+	sourceCommand := exec.Command("git", "-c", "safe.directory="+root, "rev-parse", "HEAD")
+	sourceCommand.Dir = root
+	sourceOutput, sourceErr := sourceCommand.Output()
+	if sourceErr != nil {
+		return nil, errors.New("cannot verify the current update source")
+	}
+	sourceMajor, sourceErr := preparationTarget(root, strings.TrimSpace(string(sourceOutput)))
+	if sourceErr != nil {
+		return nil, errors.New("cannot verify the current update source")
+	}
+	if sourceMajor == 8 && major == 8 {
 		return nil, nil
 	}
 	if envBool("AAVA_UPDATE_FORCE_ACTIVE_CALLS") {
@@ -478,6 +501,7 @@ func init() {
 		titles := map[string]string{"server": "Server", "ownership": "File ownership", "accounts": "Admin accounts", "config_agents": "Agents and settings", "active_calls": "Calls", "backup": "Recovery backup", "target": "AVA 8.0 release"}
 		states := map[string]string{"pass": "Ready", "attention": "Needs action", "fail": "Needs action", "not_observed": "Not checked", "not_checked": "Not checked"}
 		unavailable := false
+		configurationAdvisory := false
 		for _, item := range result.Items {
 			title, known := titles[item.ID]
 			if !known {
@@ -491,11 +515,20 @@ func init() {
 			if item.ID == "target" && item.Reason == "target_readiness_unavailable" {
 				unavailable = true
 			}
+			if item.ID == "config_agents" && item.State != "pass" {
+				configurationAdvisory = true
+			}
 			for _, action := range item.Actions {
+				if action == "account_migration_included" {
+					fmt.Fprintln(cmd.OutOrStdout(), "After the upgrade, sign in with your existing recovery admin account, change its password when prompted, then create and sign in with a named administrator account. No account changes are needed before the upgrade.")
+				}
 				if action == "account_migration_not_included" {
 					fmt.Fprintln(cmd.OutOrStdout(), "8.0 keeps your current admin account; create a named user for each person after the upgrade.")
 				}
 			}
+		}
+		if configurationAdvisory {
+			fmt.Fprintln(cmd.OutOrStdout(), "The Agents and settings check is advisory for this upgrade. AVA 8.0 validates your settings at startup. If startup fails, restore from your recovery backup.")
 		}
 		if result.Backup.State != "verified" {
 			fmt.Fprintln(cmd.OutOrStdout(), "AVA full backup requires Python 3.6 or newer with a working SQLite module on the AVA host. AVA cannot verify the host Python prerequisite from this check.")
@@ -522,7 +555,7 @@ sys.exit(0 if ok else 1)'`)
 		}
 		return nil
 	}}
-	command.Flags().StringVar(&ref, "ref", "v8.0.0", "Exact update source to check")
+	command.Flags().StringVar(&ref, "ref", "v8.0.2", "Exact update source to check")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Print the bounded preparation report as JSON")
 	rootCmd.AddCommand(command)
 }

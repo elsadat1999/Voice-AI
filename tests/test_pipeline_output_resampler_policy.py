@@ -92,6 +92,26 @@ def test_audio_profile_rejects_impossible_telephony_encoding_rate_pair():
         AppConfig(**data)
 
 
+
+def test_audio_profile_accepts_alaw_at_8khz_and_rejects_other_rates():
+    """The Admin UI profile editor offers A-law; the engine keeps it at 8 kHz like mu-law."""
+    data = _app_config().model_dump()
+    alaw_8k = {
+        "provider_pref": {
+            "input_encoding": "alaw",
+            "input_sample_rate_hz": 8000,
+            "output_encoding": "alaw",
+            "output_sample_rate_hz": 8000,
+        },
+        "transport_out": {"encoding": "alaw", "sample_rate_hz": 8000},
+    }
+    data["profiles"] = {"default": "telephony_alaw_8k", "telephony_alaw_8k": alaw_8k}
+    AppConfig(**data)
+
+    alaw_8k["provider_pref"]["output_sample_rate_hz"] = 16000
+    with pytest.raises(ValidationError, match="alaw requires 8000 Hz"):
+        AppConfig(**data)
+
 @pytest.mark.parametrize("invalid_threshold", [0, 32769, "1000", None, True])
 def test_audio_profile_rejects_invalid_talk_detect_threshold(invalid_threshold):
     config = _app_config()
@@ -340,7 +360,6 @@ def test_generic_full_agent_conversion_uses_resolved_policy_and_updates_rate(
 
     monkeypatch.setattr(module, "resample_audio", fake_resample)
     engine = object.__new__(Engine)
-    engine._resample_state_provider_out = {}
     engine._call_providers = {
         "call-deepgram": SimpleNamespace(
             _output_resampler_mode="bandlimited",
@@ -371,7 +390,7 @@ def test_generic_full_agent_conversion_uses_resolved_policy_and_updates_rate(
             {"state": None, "mode": "bandlimited"},
         )
     ]
-    assert engine._resample_state_provider_out[session.call_id] == (
+    assert session.resamplers.provider_output == (
         "bandlimited-state",
     )
 
@@ -618,3 +637,22 @@ def test_deepgram_modular_conversion_passes_explicit_policy(monkeypatch):
         "bandlimited",
     )
     assert calls == [(24000, 8000, {"mode": "bandlimited"})]
+
+
+@pytest.mark.parametrize("pcm", [False, True])
+def test_azure_file_playback_uses_actual_flat_target_on_narrowband(pcm):
+    engine = object.__new__(Engine)
+    adapter = AzureTTSAdapter("tts", _app_config(), AzureTTSProviderConfig())
+    options = {"format": {"encoding": "linear16", "sample_rate": 16000}}
+    if pcm:
+        options.update(target_encoding="linear16", target_sample_rate_hz=16000)
+    resolution = SimpleNamespace(pipeline_name="azure", tts_adapter=adapter, tts_options=options)
+    session = _session("azure", "telephony_ulaw_8k", "linear")
+    session.transport_profile.wire_encoding = "ulaw"
+    session.transport_profile.wire_sample_rate = 8000
+    engine._apply_pipeline_output_resampler_policy(session, resolution)
+    audio = bytes(range(160)) if not pcm else b"\x10\x01" * 320
+    result = engine._pipeline_audio_for_file_playback(options, audio)
+    assert len(result) == 160
+    if not pcm:
+        assert result == audio

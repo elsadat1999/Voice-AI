@@ -24,6 +24,8 @@ Welcome to Asterisk AI Voice Agent development! This directory contains everythi
 - **[Tool Development](tool-development.md)** - Create telephony/business tools and pre/in/post-call hooks (hangup, transfer, email, CRM lookups, webhooks)
 - **[Provider Development](provider-development.md)** - Add full-agent providers and STT/LLM/TTS adapters
 - **[Pipeline Development](pipeline-development.md)** - Build custom audio processing pipelines
+- **[AVA Agent Read Catalog](agent-catalog.md)** - Add a reviewed read resource for the AVA agent and classify its fields
+- **[AVA Agent Evaluations](agent-evals.md)** - Add an agent scenario, capture replay fixtures, run offline or live and read pass^k
 
 ### Testing & Quality
 
@@ -53,6 +55,11 @@ Technical specs for each provider:
 
 - **[Local Hybrid Pipeline Implementation](references/Pipeline-Local_Hybrid-Implementation.md)** - Tool execution for pipelines (real-world example)
 - **[Team Setup Guide](references/team-setup.md)** - Linear MCP integration
+
+### Design Contracts
+
+- **[Message-save lifecycle contract v1](references/ISSUE_996_MESSAGE_SAVE_CONTRACT_V1.md)** - Issue #996 contract (versioned copy)
+- **[Message-save acceptance matrix](references/ISSUE_996_ACCEPTANCE_MATRIX.md)** - Contract requirements mapped to test IDs
 
 ### Development History
 
@@ -120,7 +127,7 @@ For end-user and operator documentation, see the parent [/docs](../) directory:
 
 ## 📅 Project Status
 
-- **Latest Stable Version:** 7.7.7
+- **Latest Stable Version:** 8.0.2 (after publication, otherwise 8.0.1)
 - **Maintenance branch:** `release/7.7` for 7.7.x fixes (see the [roadmap](../ROADMAP.md))
 - **Active Branch:** `main` (feature branches → PR to `main`)
 - **Roadmap:** See [/docs/ROADMAP.md](../ROADMAP.md)

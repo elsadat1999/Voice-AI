@@ -72,10 +72,20 @@ class MCPStdioClient:
         tools = result.get("tools", [])
         return tools if isinstance(tools, list) else []
 
-    async def call_tool(self, *, name: str, arguments: Dict[str, Any], timeout_ms: Optional[int] = None) -> Dict[str, Any]:
+    async def call_tool(
+        self,
+        *,
+        name: str,
+        arguments: Dict[str, Any],
+        timeout_ms: Optional[int] = None,
+        meta: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         await self._ensure_started()
         timeout = self.default_timeout_ms if timeout_ms is None else int(timeout_ms)
-        return await self.request("tools/call", {"name": name, "arguments": arguments or {}}, timeout_ms=timeout)
+        params: Dict[str, Any] = {"name": name, "arguments": arguments or {}}
+        if meta:
+            params["_meta"] = meta
+        return await self.request("tools/call", params, timeout_ms=timeout)
 
     async def notify(self, method: str, params: Dict[str, Any]) -> None:
         await self._ensure_started()
@@ -140,10 +150,18 @@ class MCPStdioClient:
         if not self.command:
             raise MCPError(f"MCP server '{self.server_id}' missing command")
 
-        env = os.environ.copy()
+        # Per-server credentials are supplied explicitly in the MCP configuration.
+        # Preserve the operator’s explicit proxy and certificate trust settings.
+        launch_keys = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP",
+                       "SYSTEMROOT", "SystemRoot", "WINDIR", "PATHEXT", "USERPROFILE",
+                       "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+                       "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+                       "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+                       "NODE_EXTRA_CA_CERTS")
+        env = {key: os.environ[key] for key in launch_keys if key in os.environ}
         env.update(self.env)
 
-        logger.info("Starting MCP stdio server", server=self.server_id, command=self.command)
+        logger.info("Starting MCP stdio server", server=self.server_id)
         self._proc = await asyncio.create_subprocess_exec(
             *self.command,
             cwd=self.cwd,

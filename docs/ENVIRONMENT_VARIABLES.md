@@ -27,6 +27,10 @@ Set these in `.env`:
 
 ## Common operator variables
 
+### Admin API documentation
+
+The production Admin images disable Swagger, ReDoc and the full OpenAPI document by default. To enable them, set `ENABLE_API_DOCS=true` and recreate Admin UI. Requests to `/docs`, `/redoc` and `/openapi.json` require an administrator session. The scoped read API serves its own schema at `/api/v1/openapi.json`.
+
 ### Local transcription API
 
 Admin's optional `/v1/models` and `/v1/audio/transcriptions` facade uses separate
@@ -106,7 +110,7 @@ If you’re not sure, start without these; use `agent check` and `docs/Transport
 ### Live-status dashboard
 
 - `LIVE_STATUS_PUSH_TOKEN`: bearer token `ai_engine` / `local_ai_server` supply when pushing component updates to `POST /api/live-status/publish`. Falls back to `HEALTH_API_TOKEN` if unset; if neither is set the publish endpoint returns `503`.
-- `LIVE_STATUS_POLL_INTERVAL_SECONDS`: how often the Admin UI's background loop re-probes all components (default `30`, minimum `2`).
+- `LIVE_STATUS_POLL_INTERVAL_SECONDS`: how often the Admin UI's background loop re-probes all components (default `10`, minimum `2`). The default refreshes before session observations become stale after 15 seconds; larger overrides may expose stale data between polls.
 - `LIVE_STATUS_INITIAL_PROBE_TIMEOUT_SECONDS`: deadline for the eager cold-start probe on the first `/api/live-status` request before any data exists (default `2`).
 - `LIVE_STATUS_ADMIN_URL`: URL the push client on `ai_engine`/`local_ai_server` uses to reach the Admin UI API (default `http://127.0.0.1:3003`).
 - `LIVE_STATUS_PUSH_INTERVAL_SECONDS`: how often the push client fires (default `10`).
@@ -125,6 +129,8 @@ If you’re not sure, start without these; use `agent check` and `docs/Transport
 - `LOCAL_STT_BACKEND`, `LOCAL_TTS_BACKEND`, `LOCAL_AI_MODE`: local runtime/backends (see `.env.example` for the full matrix).
 - `FASTER_WHISPER_DEVICE`: device for Faster-Whisper inference — `cpu` (default), `cuda`, or `auto`. Persisted by Admin UI when you change the Device selector on the Models page.
 - `FASTER_WHISPER_COMPUTE_TYPE`: quantization precision — `int8` (default, required for CPU), `float16` (CUDA only), or `float32`. The Models page UI prevents `float16` when device is `cpu`.
+- `FASTER_WHISPER_INITIAL_PROMPT`: optional text passed to Faster-Whisper as `initial_prompt` on every transcription, to bias recognition toward names and terms callers use (for example `Jordan Lee, Priya, the billing team.`). Unset by default. Keep it short; Whisper can echo prompt words on silent or unclear audio. Faster-Whisper keeps only about 223 tokens of each hint; the server logs a warning at startup when a hint looks longer, estimating 1.5 tokens per word (roughly 150 words).
+- `FASTER_WHISPER_HOTWORDS`: optional comma- or space-separated words passed as `hotwords` (same purpose, weighted during decoding). Unset by default.
 - `LOCAL_ENABLE_FILLER_AUDIO`: `true`/`false` (default `false`) — enables pre-synthesized filler audio ("one moment…") during LLM inference. Runtime-only: toggling via the Models page or a `switch_model` WS message does **not** reload STT/LLM/TTS; enabling pre-synthesizes phrases with the active TTS backend, disabling clears the cache.
 - `LOCAL_LLM_STREAMING_TTS_OVERLAP`: `true`/`false` (default `true`) — when enabled, TTS synthesis starts on the first LLM token chunk rather than waiting for the full response. Disable on CPU-only deployments where the overlap increases latency. Same runtime-only toggle semantics as `LOCAL_ENABLE_FILLER_AUDIO`.
 - `LOCAL_LLM_CHAT_FORMAT`: explicit llama.cpp chat format such as `chatml`/`llama-3`; use `auto` to select the chat template embedded in GGUF metadata. An empty value retains the legacy raw-completion path for upgraded installations.

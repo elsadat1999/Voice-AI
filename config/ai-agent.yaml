@@ -1,9 +1,7 @@
 active_pipeline: null
 asterisk:
   app_name: asterisk-ai-voice-agent
-  # ARI call-control keepalive. With these defaults a silent packet drop is
-  # detected in approximately 20 seconds (interval + timeout), after which
-  # readiness fails and the reconnect supervisor takes over.
+  # ARI keepalive defaults and timing are documented in docs/Configuration-Reference.md.
   ws_ping_interval_sec: 10
   ws_ping_timeout_sec: 10
 audio_transport: audiosocket
@@ -41,28 +39,14 @@ barge_in:
   # Other hosted providers retain the global 250 ms minimum.
   provider_fallback_min_ms_by_provider:
     grok: 120
-  provider_output_suppress_ms: 1200
-  provider_output_suppress_extend_ms: 600
-  provider_output_suppress_chunk_extend_ms: 250
 config_version: 6
-# Provider-start failure policy. The safe default plays an Asterisk prompt and
-# hangs up. To opt into dialplan recovery, set on_provider_failure to
-# dialplan_redirect and provide a context that does not route back into AAVA.
-on_provider_failure: announce_hangup
-provider_failure_prompt: sorry-youre-having-problems
-# provider_failure_redirect_context: aava-provider-failure
-# provider_failure_redirect_extension: s
-# provider_failure_redirect_priority: 1
+# For provider failure prompts and dialplan recovery, see docs/Configuration-Reference.md.
 contexts: {}
 default_provider: google_live
 downstream_mode: stream
 external_media:
-  codec: ulaw
-  direction: both
-  format: slin16
   port_range: '18080:18099'
   rtp_host: 0.0.0.0
-  rtp_port: 18080
   sample_rate: 16000
   allowed_remote_hosts:
     - 127.0.0.1
@@ -260,13 +244,7 @@ providers:
     tts_version: v1       # Flux voices require v2; existing Aura stays v1.
     type: full
   google_live:
-    # Cloud full-agent startup recovery is opt-in (Google/Vertex, OpenAI Realtime,
-    # Grok, Deepgram Agent, ElevenLabs Agent). Use these fields on the chosen provider:
-    # connect_timeout_sec: 10         # opening timeout per socket attempt (0 < value <= 60)
-    # connect_max_retries: 0          # 0 = one attempt; maximum 3 retries
-    # connect_total_timeout_sec: null # optional connection/auth/backoff budget, <= 180s
-    # Missing fields retain legacy behavior. To test recovery, set retries to 1.
-    # See docs/Provider-Connection-Recovery.md; setup and keepalive are separate.
+    # For optional startup timeouts and retries, see docs/Provider-Connection-Recovery.md.
     api_key: ${GOOGLE_API_KEY}
     name: google_live
     capabilities:
@@ -285,10 +263,8 @@ providers:
     input_gain_target_rms: 1200
     input_sample_rate_hz: 8000
     llm_max_output_tokens: 8192
-    # Production-grade barge-in (server-side `interrupted` VAD) requires Vertex AI's GA Live model.
-    # Set `use_vertex_ai: true` and change this to `gemini-live-2.5-flash-native-audio` for production.
-    # The shipped Developer API alias below is preview-tier — fine for evaluation, unreliable for
-    # mid-utterance interruption. See docs/Provider-Google-Setup.md "Barge-In (Interruption)".
+    # For Gemini 4 Live fast mode on the Developer API, select gemini-4-live
+    # and omit thinking_level. See docs/Provider-Google-Setup.md.
     llm_model: gemini-2.5-flash-native-audio-latest
     llm_temperature: 0.4
     llm_top_k: 20
@@ -694,17 +670,9 @@ providers:
     language: en-us
     output_format: pcm_s16le
 streaming:
-  chunk_size_ms: 20
   connection_timeout_ms: 120000
   continuous_stream: true
-  # Diagnostic audio is opt-in. DIAG_ENABLE_TAPS may explicitly enable both
-  # playback taps and full-call RCA capture for a development session.
-  diag_enable_taps: false
-  # Flat playback-tap directory only. Full-call RCA captures intentionally use
-  # the separate /tmp/ai-engine-captures/<call_id>/ layout.
-  diag_out_dir: /tmp/ai-engine-taps
-  diag_post_secs: 1
-  diag_pre_secs: 1
+  # Playback taps and full-call capture are documented in docs/Configuration-Reference.md.
   empty_backoff_ticks_max: 5
   fallback_timeout_ms: 8000
   greeting_min_start_ms: 200
@@ -720,7 +688,6 @@ streaming:
     max_gain_db: 9.0
     target_rms: 1400
   provider_grace_ms: 200
-  sample_rate: 8000
 
 # ============================================================================
 # In-Call HTTP Tools (AI-invokable during conversation)
@@ -1171,14 +1138,11 @@ no_input:
   final_message: "يبدو أن الخط مو واضح أو انقطع الصوت، بتواصل معك بوقت ثاني إن شاء الله. مع السلامة!"
 vad:
   enhanced_enabled: true
-  fallback_buffer_size: 128000
-  fallback_enabled: true
   fallback_interval_ms: 4000
   max_utterance_duration_ms: 10000
   min_utterance_duration_ms: 600
   upstream_squelch_enabled: false
   use_provider_vad: false
   utterance_padding_ms: 200
-  webrtc_aggressiveness: 1
   webrtc_end_silence_frames: 50
   webrtc_start_frames: 3

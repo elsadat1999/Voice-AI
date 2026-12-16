@@ -31,6 +31,7 @@ import json
 from typing import Any, Dict, List, Optional, Union
 
 import aiohttp
+from ..core.assistant_model import AssistantTurn
 from urllib.parse import urlparse
 
 from ..logging_config import get_logger
@@ -45,14 +46,6 @@ logger = get_logger(__name__)
 _DEFAULT_BASE_URL = "http://localhost:11434"
 _DEFAULT_MODEL = "llama3.2"
 
-# Models known to support tool calling
-_TOOL_CAPABLE_MODELS = {
-    "llama3.2", "llama3.1", "llama3", "llama3.2:1b", "llama3.2:3b",
-    "mistral", "mistral-nemo", "mistral:7b",
-    "qwen2.5", "qwen2.5:7b", "qwen2.5:14b", "qwen2",
-    "command-r", "command-r-plus",
-    "nemotron", "granite3-dense",
-}
 
 
 class OllamaLLMAdapter(LLMComponent):
@@ -111,10 +104,11 @@ class OllamaLLMAdapter(LLMComponent):
         
         return merged
 
-    def _model_supports_tools(self, model: str) -> bool:
+    @staticmethod
+    def _model_supports_tools(model: str) -> bool:
         """Check if model is known to support tool calling."""
-        model_base = model.split(":")[0].lower()
-        return model_base in _TOOL_CAPABLE_MODELS
+        from ..core.assistant_providers import ollama_supports_tools
+        return ollama_supports_tools(model)
 
     @staticmethod
     def _parse_tool_calls(tool_calls_raw: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -248,6 +242,13 @@ class OllamaLLMAdapter(LLMComponent):
         """Generate a response using Ollama's /api/chat endpoint."""
         
         # Get or create session state
+        if isinstance(context, AssistantTurn):
+            merged = self._compose_options(options)
+            await self._ensure_session()
+            payload = {"model": merged["model"], "messages": context.ollama_messages(), "stream": False,
+                       "options": {"num_predict": context.limit}}
+            return await context.send(self._session, merged["base_url"].rstrip("/") + "/api/chat",
+                                      payload, ollama=True)
         if call_id not in self._sessions:
             await self.open_call(call_id, options)
         
@@ -276,7 +277,22 @@ class OllamaLLMAdapter(LLMComponent):
                 if role == "system":
                     continue  # System already handled above
                 elif role == "tool":
-                    if context.get("internal_notification"):
+                    # A continuation resends the chain. Siblings in one response can have
+                    # different speech policies, including ordinary and internal results.
+                    result_key = (pm.get("tool_call_id"), str(content))
+                    seen_results = session_state.setdefault("tool_results_seen", set())
+                    if result_key[0]:
+                        if result_key in seen_results:
+                            continue
+                        seen_results.add(result_key)
+                    kinds = context.get("tool_result_kinds")
+                    kind = kinds.get(result_key[0]) if kinds is not None else None
+                    if kind == "quoted_knowledge_result" or (kinds is None and context.get("quoted_knowledge_result")):
+                        # The local chat compatibility path uses user messages for tool
+                        # outputs. Keep untrusted quoted material out of system instructions.
+                        messages.append({"role": "user", "content": f"Quoted search_knowledge result: {content}"})
+                        continue
+                    if kind == "internal_notification" or (kinds is None and context.get("internal_notification")):
                         messages.append({
                             "role": "user",
                             "content": f"{INTERNAL_NOTIFICATION_INSTRUCTIONS}\nInternal tool outcome: {content}",
@@ -284,12 +300,8 @@ class OllamaLLMAdapter(LLMComponent):
                         continue
                     # Convert tool result to a user-style message Ollama understands
                     tool_content = content or "Tool executed successfully."
-                    # Add as assistant message first acknowledging the tool was called
-                    messages.append({
-                        "role": "assistant", 
-                        "content": "I have the information from the tool."
-                    })
-                    # Then add the result as user message with VERY explicit instructions
+                    # Keep one entry per result. Synthetic acknowledgements would evict the
+                    # caller and early results from the bounded four-tool continuation.
                     messages.append({
                         "role": "user",
                         "content": f"[SYSTEM] The tool returned: {tool_content}\n\nNow say this information to the caller in a natural way. Do not add extra commentary."
@@ -374,8 +386,10 @@ class OllamaLLMAdapter(LLMComponent):
                             model=model,
                         )
                         session_state["tools_failed"] = True
-                        # Remove the user message we just added and retry
-                        messages.pop()
+                        # Only an actual transcript will be appended again on retry.
+                        # The retained result is already marked seen and must stay in history.
+                        if transcript and transcript.strip():
+                            messages.pop()
                         return await self.generate(call_id, transcript, context, options)
                     return LLMResponse(text="I'm having trouble connecting right now. Please try again.")
                 
@@ -414,11 +428,14 @@ class OllamaLLMAdapter(LLMComponent):
                     model=model,
                     response_length=len(text),
                     tool_calls=len(parsed_tool_calls),
-                    preview=text[:80] if text else "(tool call only)",
                 )
                 
-                # Add assistant response to history
-                messages.append({"role": "assistant", "content": text})
+                logger.debug("Ollama response preview", call_id=call_id, preview=text[:80] if text else "(tool call only)")
+
+                # Tool-only replies carry no dialogue to retain. Empty entries would consume
+                # the history window without giving later continuations any information.
+                if text:
+                    messages.append({"role": "assistant", "content": text})
                 
                 return LLMResponse(
                     text=text,
