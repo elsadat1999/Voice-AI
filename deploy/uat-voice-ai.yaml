@@ -1,0 +1,382 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: admin-ui-manager
+  namespace: voice-ai-uat
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: admin-ui-manager-binding
+  namespace: voice-ai-uat
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: voice-ai-uat
+roleRef:
+  kind: Role
+  name: admin-ui-manager
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: voice-ai-uat-data-pvc
+  namespace: voice-ai-uat
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-engine-service
+  namespace: voice-ai-uat
+spec:
+  type: ClusterIP
+  selector:
+    app: ai-engine
+  ports:
+    - name: health
+      port: 15000
+      targetPort: 15000
+      protocol: TCP
+    - name: audiosocket
+      port: 8090
+      targetPort: 8090
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: admin-ui-service
+  namespace: voice-ai-uat
+spec:
+  type: ClusterIP
+  selector:
+    app: admin-ui
+  ports:
+    - name: http
+      port: 3003
+      targetPort: 3003
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ai-engine
+  namespace: voice-ai-uat
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ai-engine
+  template:
+    metadata:
+      labels:
+        app: ai-engine
+    spec:
+      initContainers:
+        - name: init-ai-engine
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /app/project/config /app/project/data /app/project/logs /mnt/asterisk_media \
+                       /var/lib/ava-engine-trust /var/lib/ava-engine-private /var/lib/ava-phone-trust
+              if [ ! -f /app/project/config/ai-agent.yaml ]; then
+                cp /config-src/ai-agent.yaml /app/project/config/ai-agent.yaml
+              fi
+              cp -f /env-src/.env /app/project/.env
+              chown -R 1000:1000 /app/project /mnt/asterisk_media \
+                                 /var/lib/ava-engine-trust /var/lib/ava-engine-private /var/lib/ava-phone-trust
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/project
+              subPath: project
+            - name: data-volume
+              mountPath: /mnt/asterisk_media
+              subPath: media
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-trust
+              subPath: ava-engine-trust
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-private
+              subPath: ava-engine-private
+            - name: data-volume
+              mountPath: /var/lib/ava-phone-trust
+              subPath: ava-phone-trust
+            - name: config-source
+              mountPath: /config-src
+            - name: env-source
+              mountPath: /env-src
+      containers:
+        - name: ai-engine
+          image: registry.2.24.0.169.sslip.io/voice-ai-uat/ai-engine:v8.0.2
+          imagePullPolicy: Always
+          ports:
+            - name: health
+              containerPort: 15000
+              protocol: TCP
+            - name: audiosocket
+              containerPort: 8090
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: voice-ai-secrets
+          env:
+            - name: DOCKER_CONTAINER
+              value: "1"
+            - name: PYTHONPATH
+              value: "/app"
+            - name: PYTHONUNBUFFERED
+              value: "1"
+            - name: HEALTH_BIND_HOST
+              value: "0.0.0.0"
+            - name: ASTERISK_HOST
+              value: "asterisk-service.voice-ai.svc.cluster.local"
+            - name: ASTERISK_ARI_PORT
+              value: "8088"
+            - name: ASTERISK_APP_NAME
+              value: "asterisk-ai-voice-agent-uat"
+            - name: CALL_RECORDING_ENABLED
+              value: "true"
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 15000
+              scheme: HTTP
+            initialDelaySeconds: 20
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 15000
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/config
+              subPath: project/config
+            - name: data-volume
+              mountPath: /app/data
+              subPath: project/data
+            - name: data-volume
+              mountPath: /mnt/asterisk_media
+              subPath: media
+            - name: data-volume
+              mountPath: /app/logs
+              subPath: project/logs
+            - name: data-volume
+              mountPath: /app/.env
+              subPath: project/.env
+            - name: data-volume
+              mountPath: /app/project
+              subPath: project
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-trust
+              subPath: ava-engine-trust
+              readOnly: true
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-private
+              subPath: ava-engine-private
+            - name: data-volume
+              mountPath: /var/lib/ava-phone-trust
+              subPath: ava-phone-trust
+      volumes:
+        - name: data-volume
+          persistentVolumeClaim:
+            claimName: voice-ai-uat-data-pvc
+        - name: config-source
+          configMap:
+            name: voice-ai-config
+        - name: env-source
+          secret:
+            secretName: voice-ai-dotenv
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: admin-ui
+  namespace: voice-ai-uat
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: admin-ui
+  template:
+    metadata:
+      labels:
+        app: admin-ui
+    spec:
+      initContainers:
+        - name: init-admin-ui
+          image: busybox:1.36
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              mkdir -p /app/project/config /app/project/data /app/project/logs /mnt/asterisk_media \
+                       /var/lib/ava-admin /var/lib/ava-engine-trust /var/lib/ava-phone-trust
+              if [ ! -f /app/project/config/ai-agent.yaml ]; then
+                cp /config-src/ai-agent.yaml /app/project/config/ai-agent.yaml
+              fi
+              cp -f /env-src/.env /app/project/.env
+              chmod 0700 /var/lib/ava-admin
+              chown -R 1000:1000 /app/project /mnt/asterisk_media \
+                                 /var/lib/ava-admin /var/lib/ava-engine-trust /var/lib/ava-phone-trust
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/project
+              subPath: project
+            - name: data-volume
+              mountPath: /mnt/asterisk_media
+              subPath: media
+            - name: data-volume
+              mountPath: /var/lib/ava-admin
+              subPath: ava-admin
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-trust
+              subPath: ava-engine-trust
+            - name: data-volume
+              mountPath: /var/lib/ava-phone-trust
+              subPath: ava-phone-trust
+            - name: config-source
+              mountPath: /config-src
+            - name: env-source
+              mountPath: /env-src
+      containers:
+        - name: admin-ui
+          image: registry.2.24.0.169.sslip.io/voice-ai-uat/admin-ui:v8.0.2
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 3003
+              protocol: TCP
+          envFrom:
+            - secretRef:
+                name: voice-ai-secrets
+          env:
+            - name: DOCKER_CONTAINER
+              value: "1"
+            - name: UVICORN_HOST
+              value: "0.0.0.0"
+            - name: UVICORN_PORT
+              value: "3003"
+            - name: PROJECT_ROOT
+              value: "/app/project"
+            - name: HOST_PROJECT_ROOT
+              value: "/app/project"
+            - name: CALL_HISTORY_DB_PATH
+              value: "/app/data/call_history.db"
+            - name: AAVA_ADMIN_STATE_DIR
+              value: "/var/lib/ava-admin"
+            - name: AAVA_TRUSTED_PROXIES
+              value: "10.42.0.0/16,10.43.0.0/16,127.0.0.1"
+            - name: ASTERISK_HOST
+              value: "asterisk-service.voice-ai.svc.cluster.local"
+            - name: ASTERISK_ARI_PORT
+              value: "8088"
+            - name: AI_ENGINE_HEALTH_URL
+              value: "http://ai-engine-service:15000"
+            - name: HEALTH_CHECK_AI_ENGINE_URL
+              value: "http://ai-engine-service:15000"
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 3003
+              scheme: HTTP
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 3003
+              scheme: HTTP
+            initialDelaySeconds: 10
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          volumeMounts:
+            - name: data-volume
+              mountPath: /app/data
+              subPath: project/data
+            - name: data-volume
+              mountPath: /app/project
+              subPath: project
+            - name: data-volume
+              mountPath: /mnt/asterisk_media
+              subPath: media
+            - name: data-volume
+              mountPath: /var/lib/ava-admin
+              subPath: ava-admin
+            - name: data-volume
+              mountPath: /var/lib/ava-engine-trust
+              subPath: ava-engine-trust
+            - name: data-volume
+              mountPath: /var/lib/ava-phone-trust
+              subPath: ava-phone-trust
+              readOnly: true
+      volumes:
+        - name: data-volume
+          persistentVolumeClaim:
+            claimName: voice-ai-uat-data-pvc
+        - name: config-source
+          configMap:
+            name: voice-ai-config
+        - name: env-source
+          secret:
+            secretName: voice-ai-dotenv
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: admin-ui-uat-ingress
+  namespace: voice-ai-uat
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    traefik.ingress.kubernetes.io/router.entrypoints: web,websecure
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: voice-uat.2.24.0.169.sslip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: admin-ui-service
+                port:
+                  number: 3003
+  tls:
+    - hosts:
+        - voice-uat.2.24.0.169.sslip.io
+      secretName: voice-ai-uat-tls-secret
